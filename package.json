@@ -1,0 +1,10 @@
+{
+  "name": "chrona-mcp",
+  "private": true,
+  "dependencies": {
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "fast-check": "^4.11.0"
+  }
+}

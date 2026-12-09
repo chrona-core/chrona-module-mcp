@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "source": [
+    "DEVELOPMENT.md",
+    "LICENSE",
+    "agent-conversations.ts",
+    "app-overview.ts",
+    "authentication.ts",
+    "bun.lock",
+    "delivery.ts",
+    "index.ts",
+    "module.json",
+    "package.json",
+    "redaction.ts",
+    "runtime.bun.test.ts",
+    "test.ts",
+    "validation.ts"
+  ],
+  "artifacts": [],
+  "build": {
+    "commands": [],
+    "toolchain": "bun 1.4.2",
+    "target": "bun (source only)"
+  }
+}
