@@ -13,13 +13,20 @@ type McpTool = { name: string; description: string; inputSchema: Args; run(args:
 type Contract = { target: string | { moduleId: string; tool: string }; label?: string; inputSchema: Args; moduleId?: string; hash?: string; policy?: "allow" | "ask" };
 const call = (target: string, args: Args = {}, options: { key?: string } = {}) => applicationCall(target, Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined)), options);
 const conversations = createAgentConversations({ source: "mcp", dataDir: chrona.paths.data, call, reply: () => {} });
-let polling = false;
-const timer = setInterval(() => {
-  if (polling) return;
-  polling = true;
-  void conversations.poll().catch(error => console.error(JSON.stringify({ component: "mcp", event: "conversation_poll_failed", error: redactSensitiveText(String(error), 300) }))).finally(() => { polling = false; });
-}, 1000);
-onDisconnect(() => clearInterval(timer));
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let disconnected = false;
+function schedulePoll() {
+  if (pollTimer || disconnected) return;
+  pollTimer = setTimeout(async () => {
+    let pending = true;
+    try { pending = await conversations.poll(); }
+    catch (error) { console.error(JSON.stringify({ component: "mcp", event: "conversation_poll_failed", error: redactSensitiveText(String(error), 300) })); }
+    finally { pollTimer = undefined; }
+    if (pending) schedulePoll();
+  }, 1000);
+}
+onDisconnect(() => { disconnected = true; clearTimeout(pollTimer); });
+schedulePoll();
 async function ownedSession(id: unknown) {
   const session = id as string;
   if (!await conversations.owns(session)) throw Object.assign(new Error("MCP conversation not found"), { code: "not_found" });
@@ -28,15 +35,20 @@ async function ownedSession(id: unknown) {
 async function ask(args: Args) {
   const session = args.sessionId === undefined ? undefined : await ownedSession(args.sessionId);
   const sent = await conversations.send({ session, key: args.key as string | undefined, text: args.text, requestKey: args.requestKey as string | undefined });
-  const until = Date.now() + 120000;
-  while (Date.now() < until) {
-    await conversations.poll();
-    const run = (await conversations.runs()).find(run => run.id === sent.runId);
-    if (!run?.active) return { ...sent, reply: (await conversations.messages(sent.sessionId)).filter(message => message.direction === "out").at(-1)?.text ?? null, status: run?.status };
-    if (run.status === "unknown") return { ...sent, status: "unknown" };
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  return { ...sent, status: "pending" };
+  try {
+    const until = Date.now() + 120000;
+    while (Date.now() < until) {
+      const run = await conversations.execution(sent.sessionId);
+      if (run?.runId !== sent.runId) return { ...sent, status: "pending" };
+      if (!run.active && !run.replyPending) {
+        const snapshot = await conversations.snapshot(sent.sessionId);
+        return { ...sent, reply: snapshot.messages.findLast(message => message.direction === "out" && message.execution?.runId === sent.runId)?.text ?? null, status: run.status };
+      }
+      if (run.status === "unknown") return { ...sent, status: "unknown" };
+      await Bun.sleep(1000);
+    }
+    return { ...sent, status: "pending" };
+  } finally { schedulePoll(); }
 }
 function requiresDecisionTool(name: string, input: unknown) {
   const kind = (input as { input?: { kind?: string } } | undefined)?.input?.kind;
@@ -83,7 +95,10 @@ const tools: McpTool[] = [
   { name: "chrona_module_reference", description: "Read declared interface documentation: omit target for the index, or specify the exact <module>.<tool>. Metadata grants no authority.", inputSchema: schema({ target: { type: "string", pattern: "^[a-z][a-z0-9-]{1,40}\\.[a-z][a-z0-9-]{1,40}$" } }), run: args => args.target ? call("modules.tools", args) : readItems(call, "modules.tools", args) },
   { name: "chrona_module_call", description: "Call a current user tool with policy allow. Use an Agent Run for tools requiring confirmation. Reconcile unknown outcomes with the original key.", inputSchema: schema({ name: { type: "string", pattern: "^[a-z][a-z0-9-]{1,40}\\.[a-z][a-z0-9-]{1,40}$" }, arguments: { type: "object", additionalProperties: true }, key: { type: "string", minLength: 1, maxLength: 200 } }, ["name"]), run: discoveredCall },
 ];
-const text = (value: unknown, isError = false) => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value ?? null, null, 1) }], ...(isError ? { isError } : {}) });
+const text = (value: unknown, isError = false) => ({
+  content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value ?? null, null, 1) }],
+  ...(isError ? { isError } : { structuredContent: object(value) ? value : { value: value ?? null } }),
+});
 const rpcError = (code: number, message: string) => Object.assign(new Error(message), { code });
 async function handle(method: string, params: Args) {
   if (method === "initialize") {

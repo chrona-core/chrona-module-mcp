@@ -9,11 +9,13 @@
     "bun.lock",
     "delivery.ts",
     "index.ts",
+    "meta.json",
     "module.json",
     "package.json",
     "redaction.ts",
     "runtime.bun.test.ts",
     "test.ts",
+    "tsconfig.json",
     "validation.ts"
   ],
   "artifacts": [],

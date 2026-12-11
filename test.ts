@@ -78,7 +78,9 @@ const tool = async (name: string, args: unknown = {}) => (await rpc("tools/call"
 const json = async (name: string, args: Args = {}) => {
   const result = await tool(name, args);
   assert.ok(!result.isError, result.content[0].text);
-  return JSON.parse(result.content[0].text);
+  const value = JSON.parse(result.content[0].text);
+  assert.deepEqual(result.structuredContent, value !== null && typeof value === "object" && !Array.isArray(value) ? value : { value });
+  return value;
 };
 const forwarded = () => module.calls.filter((entry: { method: string }) => entry.method === "call");
 try {
