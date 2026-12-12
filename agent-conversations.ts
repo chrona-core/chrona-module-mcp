@@ -12,8 +12,8 @@ type Call = (target: string, args?: Args, options?: { key?: string }) => Promise
 type Transcript = { at: string; kind: string; text?: string; tool?: string; error?: boolean }[];
 type Execution = { runId: string; status: string; active: boolean; phase?: string; reason?: string; canContinue: boolean; replyPending?: boolean; pendingAdmission?: { requestKey: string }; pendingContinuation?: { runId: string; requestKey: string }; applicationDelivery?: ApplicationDelivery[] };
 type Message = { id: string; direction: "in" | "out"; text: string; createdAt: string; attachments: unknown[]; externalId?: string; inReplyTo?: string; input?: string; requestKey?: string; runId?: string; delivery?: "pending" | "accepted"; execution?: Execution; progress?: string };
-type RunRequest = { prompt: string; tools: Target[]; content: string[] };
-type Turn = { pendingToolResults?: string[]; applicationDelivery?: ApplicationDelivery[]; deliveryCheckedAt?: string; id: string; key: string; text: string; prompt?: string; input?: string; content?: string[]; at: string; runId?: string; status: string; active: boolean; phase?: string; reason?: string; cursor?: string; streamPending?: boolean; continuationOf?: string; runRequest?: RunRequest; baseline: Transcript; transcript: Transcript; interactions: { id: string; status: string }[] };
+type RunRequest = { prompt: string; tools: Target[]; attachments: string[] };
+type Turn = { pendingToolResults?: string[]; applicationDelivery?: ApplicationDelivery[]; deliveryCheckedAt?: string; id: string; key: string; text: string; prompt?: string; input?: string; attachments?: string[]; at: string; runId?: string; status: string; active: boolean; phase?: string; reason?: string; cursor?: string; eventCursor?: string; streamPending?: boolean; continuationOf?: string; runRequest?: RunRequest; baseline: Transcript; transcript: Transcript; interactions: { id: string; status: string }[] };
 type Conversation = { id: string; contextId?: string; key: string; title: string; status: "active" | "ended"; source: "web" | "mcp" | "qq"; createdAt: string; lastActivityAt: string; messages: Message[]; turns: Turn[] };
 type State = { sessions: Conversation[] };
 type Options = { dataDir: string; call: Call; reply: (event: Args) => void; now?: () => Date; source?: "web" | "mcp" | "qq"; tools?: Target[]; deliveryPages?: DeliveryPages };
@@ -32,7 +32,7 @@ function isRunRequest(input: unknown): input is RunRequest {
   const value = input as Record<string, unknown>;
   return typeof value.prompt === "string" && value.prompt.length <= 200_000
     && Array.isArray(value.tools) && value.tools.length <= 100 && value.tools.every(tool => typeof tool === "string" || !!tool && typeof tool === "object" && typeof (tool as { moduleId?: unknown }).moduleId === "string" && typeof (tool as { tool?: unknown }).tool === "string")
-    && Array.isArray(value.content) && value.content.length <= 10 && value.content.every(ref => typeof ref === "string");
+    && Array.isArray(value.attachments) && value.attachments.length <= 10 && value.attachments.every(ref => typeof ref === "string");
 }
 function journalDatabase(dataDir: string) {
   const directory = join(dataDir, "conversations"), path = join(directory, "sessions.sqlite");
@@ -77,7 +77,16 @@ async function load(dataDir: string, id?: string, selection: Selection = {}): Pr
 function validSession(session: Conversation | null, summary: boolean) {
   if (!session || !isAgentConversation(session.id)) return false;
   if (!summary && (!Array.isArray(session.messages) || !Array.isArray(session.turns))) return false;
-  return summary || session.turns.every(validTurn);
+  if (summary) return true;
+  for (const turn of session.turns) {
+    migrateAttachmentRefs(turn);
+    if (turn.runRequest) migrateAttachmentRefs(turn.runRequest);
+  }
+  return session.turns.every(validTurn);
+}
+function migrateAttachmentRefs(value: { attachments?: string[]; content?: string[] }) {
+  if (value.attachments === undefined && Array.isArray(value.content)) value.attachments = value.content;
+  delete value.content;
 }
 function validTurn(turn: Turn) {
   return (turn.pendingToolResults === undefined || (Array.isArray(turn.pendingToolResults)
@@ -125,7 +134,7 @@ async function start(options: Runtime, state: State, session: Conversation, turn
   if (!turn.runRequest) {
     const tools = await conversationTools(options);
     if (tools.length > 100) throw failure("conflict", "Web conversation tool selection exceeds 100 interfaces");
-    turn.runRequest = { prompt: turn.prompt ?? turn.text, tools, content: turn.content ?? [] };
+    turn.runRequest = { prompt: turn.prompt ?? turn.text, tools, attachments: turn.attachments ?? [] };
     // Freeze the complete admission payload before crossing the Agent boundary.
     await save(options.dataDir, state);
   }
@@ -163,10 +172,22 @@ function applyReadPage(turn: Turn, page: AgentReadPage, before?: string) {
   turn.interactions = page.interactions;
   captureApplicationDelivery(turn, page.items);
 }
-async function readTranscript(call: Call, turn: Turn, before?: string) {
+async function readTranscript(call: Call, turn: Turn, before?: string, eventView = false) {
   try {
     let page: AgentReadPage;
     let more: boolean;
+    if (eventView) {
+      do {
+        page = await call("agent.read", { runId: turn.runId, view: "events", ...(turn.eventCursor ? { cursor: turn.eventCursor } : {}), limit: 100 }) as AgentReadPage;
+        applyReadPage(turn, page);
+        more = page.items.length === 100 && !!page.nextCursor && page.nextCursor !== turn.eventCursor;
+        if (page.nextCursor) turn.eventCursor = page.nextCursor;
+      } while (more);
+      if (turn.active) return false;
+      page = await call("agent.read", { runId: turn.runId, limit: 100 }) as AgentReadPage;
+      if (page.transcript) turn.transcript = before === undefined ? page.transcript : page.transcript.filter(item => Date.parse(item.at) < Date.parse(before));
+      return page.transcript !== undefined;
+    }
     do {
       page = await call("agent.read", { runId: turn.runId, ...(turn.cursor ? { cursor: turn.cursor } : {}), limit: 100 }) as typeof page;
       applyReadPage(turn, page, before);
@@ -199,9 +220,13 @@ function terminalReply(now: Runtime["now"], turn: Turn, previous?: Message): Mes
 async function refresh(options: Runtime, state: State, session: Conversation, turn: Turn) {
   const { call, now, reply } = options;
   if (!turn.runId) return;
-  turn.streamPending = !await readTranscript(call, turn, session.turns[session.turns.indexOf(turn) + 1]?.at);
+  const previousTurn = JSON.stringify(turn);
+  turn.streamPending = !await readTranscript(call, turn, session.turns[session.turns.indexOf(turn) + 1]?.at, options.source === "mcp");
   // A finished Run is not evidence that its final reply has been retrieved.
-  if (turn.active || (turn.status === "finished" && turn.streamPending)) { await save(options.dataDir, state); return; }
+  if (turn.active || (turn.status === "finished" && turn.streamPending)) {
+    if (previousTurn !== JSON.stringify(turn)) await save(options.dataDir, state);
+    return;
+  }
   await reconcileDelivery(options, state, session, turn, false);
   const previous = session.messages.find(message => message.id === `reply:${turn.id}`);
   const message = terminalReply(now, turn, previous);
@@ -233,11 +258,13 @@ async function reconcileDelivery(options: Runtime, state: State, session: Conver
 function needsRefresh(session: Conversation, turn: Turn) {
   return turn.runId && (turn.active || turn.streamPending || turn.pendingToolResults?.length || !session.messages.find(message => message.id === `reply:${turn.id}`)?.execution);
 }
+function hasPendingDelivery(turn: Turn) {
+  return turn.applicationDelivery?.some(delivery => delivery.receiptCheck !== "current" || !["approved", "rejected"].includes(delivery.receipt.state));
+}
 function needsBackgroundDelivery(options: Runtime, turn: Turn) {
   // Follow unresolved receipts until approval/rejection. Historical activation/page
   // evidence is refreshed on explicit execution/messages reads, without a TTL.
-  return turn.applicationDelivery?.some(delivery => delivery.receiptCheck !== "current" || !["approved", "rejected"].includes(delivery.receipt.state))
-    && (!turn.deliveryCheckedAt || options.now().getTime() - Date.parse(turn.deliveryCheckedAt) >= 1500);
+  return hasPendingDelivery(turn) && (!turn.deliveryCheckedAt || options.now().getTime() - Date.parse(turn.deliveryCheckedAt) >= 1500);
 }
 async function refreshSession(options: Runtime, state: State, session: Conversation) {
   for (const turn of session.turns) {
@@ -304,7 +331,7 @@ async function enqueueTurn(options: Runtime, state: State, session: Conversation
   const { now } = options;
   const at = now().toISOString(), id = randomUUID();
   const message: Message = { id, direction: "in", text: input.text, createdAt: at, externalId: input.requestKey, attachments: input.attachments ?? [] };
-  const turn: Turn = { id, key, continuationOf, text: input.text, prompt, input: identity, content: (input.attachments ?? []).flatMap(file => file && typeof file === "object" && "ref" in file && typeof file.ref === "string" ? [file.ref] : []), at, status: "pending", active: true, baseline: session.turns.at(-1)?.transcript ?? [], transcript: [], interactions: [] };
+  const turn: Turn = { id, key, continuationOf, text: input.text, prompt, input: identity, attachments: (input.attachments ?? []).flatMap(file => file && typeof file === "object" && "ref" in file && typeof file.ref === "string" ? [file.ref] : []), at, status: "pending", active: true, baseline: session.turns.at(-1)?.transcript ?? [], transcript: [], interactions: [] };
   session.messages.push(message); session.turns.push(turn); session.lastActivityAt = at;
   await save(options.dataDir, state); await start(options, state, session, turn);
   return result(session, turn, message);
@@ -457,11 +484,9 @@ export function createAgentConversations(inputOptions: Options) {
       await save(dataDir, state); return { ok: true };
     }),
     poll: () => serial(async () => {
-      const summaries = await load(dataDir, undefined, { summaries: true }), operation = { ...deliveryOperation(options), background: true };
-      for (const { id } of summaries.sessions) {
-        const state = await load(dataDir, id);
-        for (const session of state.sessions) await refreshSession(operation, state, session);
-      }
+      const state = await load(dataDir), operation = { ...deliveryOperation(options), background: true };
+      for (const session of state.sessions) await refreshSession(operation, { sessions: [session] }, session);
+      return state.sessions.some(session => session.turns.some(turn => needsRefresh(session, turn) || hasPendingDelivery(turn)));
     }),
     runs: async () => (await load(dataDir)).sessions.flatMap(session => session.turns.slice(-10).map(turn => ({ id: turn.runId, sessionId: session.id, sessionTitle: session.title, status: turn.status, active: turn.active, reason: turn.reason, phase: turn.phase, interactions: turn.interactions }))).filter(run => run.id),
     interrupt: (runId: string) => serial(async () => {

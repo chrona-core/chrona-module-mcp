@@ -16,7 +16,7 @@ import type { StewardPorts } from "../Chrona/packages/kernel/src/ports";
 import "../Chrona/packages/kernel/src/modules/module-effects";
 
 // Exercise the real durable Run view and Provider transcript path, without launching a model.
-test("a confirmed failed Run survives a throwing Provider transcript read without replay or cursor mixing", async () => {
+test.each(["web", "mcp"] as const)("%s Run reads recover without replay or cursor mixing", async source => {
   registerSystemModules();
   const db = testDb({ injectedAgent: false }), dataDir = await mkdtemp(join(tmpdir(), "chrona-conversation-run-read-"));
   const databases = await db.$queryRawUnsafe<{ name: string; file: string }[]>("PRAGMA database_list");
@@ -52,7 +52,7 @@ test("a confirmed failed Run survives a throwing Provider transcript read withou
       calls.push({ name, args });
       return agent.handle({ ports, workspaceId, caller, call: { id: key, key } }, name, args);
     };
-    const restart = () => createAgentConversations({ dataDir, source: "web", tools: [], reply: () => {}, call: async (target, args = {}, options = {}) => {
+    const restart = () => createAgentConversations({ dataDir, source, tools: [], reply: () => {}, call: async (target, args = {}, options = {}) => {
       if (target === "web.settings") return { provider: null };
       if (target === "modules.tools") return { items: [], nextCursor: null };
       if (target.startsWith("agent.")) return invoke(target.slice(6), args, options.key);
@@ -64,6 +64,23 @@ test("a confirmed failed Run survives a throwing Provider transcript read withou
     await db.runEvent.create({ data: { runId, sequence: 323, kind: "progress", payload: { type: "progress", value: { phase: "thinking" } } } });
     await db.runEvent.create({ data: { runId, sequence: 324, kind: "raw", payload: { type: "chrona_raw_gap", reason: "too_large" } } });
     expect(await restart().execution(sent.sessionId)).toMatchObject({ status: "running", active: true, phase: "thinking" });
+    if (source === "mcp") {
+      const turn = (await journal()).sessions[0].turns[0];
+      expect(turn.cursor).toBeUndefined();
+      expect(JSON.parse(Buffer.from(turn.eventCursor, "base64url").toString())).toMatchObject({ kind: "events", sequence: 323 });
+      expect(requests.filter(name => name === "transcript")).toHaveLength(0);
+      await db.runEvent.create({ data: { runId, sequence: 325, kind: "progress", payload: { type: "progress", value: { phase: "writing" } } } });
+      await db.run.update({ where: { id: runId }, data: { status: "finished", stopStatus: "confirmed", endedAt: new Date() } });
+      expect(await restart().poll()).toBe(false);
+      expect(calls.filter(call => call.name === "read").map(call => call.args)).toEqual([
+        { runId, view: "events", limit: 100 }, { runId, view: "events", cursor: turn.eventCursor, limit: 100 }, { runId, limit: 100 },
+      ]);
+      expect(requests.filter(name => name === "transcript")).toHaveLength(1);
+      expect((await restart().snapshot(sent.sessionId)).messages).toContainEqual(expect.objectContaining({ direction: "out", text: "retained progress" }));
+      expect(await restart().poll()).toBe(false);
+      expect(calls.filter(call => call.name === "read")).toHaveLength(3);
+      return;
+    }
     const cursor = (await journal()).sessions[0].turns[0].cursor;
     expect(JSON.parse(Buffer.from(cursor, "base64url").toString())).toMatchObject({ kind: "normalized", sequence: 323 });
     await db.run.update({ where: { id: runId }, data: { status: "failed", stopStatus: "confirmed", endedAt: new Date(), error: "Pi raw event stream is incomplete" } });

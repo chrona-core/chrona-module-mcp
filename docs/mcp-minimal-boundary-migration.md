@@ -2,7 +2,7 @@
 
 > 当前状态：Coding 与 coding-web 已退役，包含旧 work-v2；当前 Chat 独立拥有会话与执行记录。本文的 Coding/Editor 接口、源码路径、验收和部署描述仅作历史记录，不是现行接入指引。详见[Coding 退役说明](../../chrona-module-author/docs/coding-retirement.md)。
 
-日期：2026-11-09。范围：恢复普通可选 MCP 应用；不迁移旧数据，不保留旧接口，不新增内核公开工具。该次 MCP 迁移时 Mind、Coding、Editor、Remind 暂停并保留源码。Coding/coding-web 后续曾恢复，现已退役，见[Coding 退役说明](../../chrona-module-author/docs/coding-retirement.md)；Editor 已退役并移除，见[退役记录](../../chrona-module-author/docs/editor-retirement.md)。当前仅 Mind、Remind 整应用暂停。以下验证计数与部署证据保留为当时记录。
+日期：2026-11-09。范围：恢复普通可选 MCP 应用；不迁移旧数据，不保留旧接口，不新增内核公开工具。该次 MCP 迁移时 Mind、Coding、Editor、Remind 暂停并保留源码。Coding/coding-web 后续曾恢复，现已退役，见[Coding 退役说明](../../chrona-module-author/docs/coding-retirement.md)；Editor 的退役记录保留在 Author 仓库的 Git 历史中。当前仅 Mind、Remind 整应用暂停。以下验证计数与部署证据保留为当时记录。
 
 ## 使用范围
 
@@ -37,7 +37,7 @@ chrona admin install mcp --request-key <稳定的安装请求键>
 1. 重新生成共享会话、记忆、偏好副本及 Agent/Web 产物；以当前材料刷新 13 份离线 Git 源种子，验证后构建 linux-x64 发行包。
 2. 实际二进制在全新数据目录启动，健康检查、Web 首页与 Today 通过；依赖安装强制 `bun install --offline`。
 3. 独立临时实例通过 `admin install mcp` 安装普通 MCP，启动后成功完成 JSON-RPC initialize；无密钥及错误密钥均为 401，发现 24 个工具并实际调用 `chrona_modules`。
-4. 发行资源含唯一 builtin Agent；普通应用为 Author、Events、Files、MCP、memory-local、Notify、QQ、Web。Mind/Coding/Editor/Remind 不进入运行资源，其源种子保留。
+4. 当时的发行资源含唯一 builtin Agent；普通应用为 Author、Events、Files、MCP、memory-local、Notify、QQ、Web。Mind/Coding/Editor/Remind 未进入运行资源，其源种子保留。现行退役决定见[页面与模块退役](../../chrona-design/architecture.md#页面与模块退役)。
 
 本轮发行二进制 SHA-256 为 `ac1efee1924a94931b2f219edd11f137e083701cddd67832a75271218654206e`，归档为 `3a0a5d659fad53db9c4609a7a026285b2d4d85caa6a60f5cec761aa455650cd8`。MCP 源种子 commit 为 `5db80b1e96a18e9ff0abcc29ce7349679f713f31`。结构化记录在 `.tmp/mcp-migration/results.json`。
 

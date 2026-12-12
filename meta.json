@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "title": "MCP",
+  "titleZh": "MCP",
+  "description": "为所有者的 Agent 提供经过认证的 MCP 端点。",
+  "descriptionEn": "Expose an authenticated MCP endpoint for the owner’s agents.",
+  "category": "Developer tools",
+  "categoryZh": "开发工具",
+  "icon": "plug"
+}
