@@ -1,4 +1,6 @@
 {
+  "manifestVersion": 1,
+  "version": "0.1.0",
   "name": "mcp",
   "description": "Owner MCP endpoint at /api/mcp using current routed contracts and app-owned conversations.",
   "entry": "index.ts",

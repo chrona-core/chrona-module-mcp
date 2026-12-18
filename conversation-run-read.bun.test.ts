@@ -43,10 +43,10 @@ test.each(["web", "mcp"] as const)("%s Run reads recover without replay or curso
     };
     const backend = await db.module.create({ data: { workspaceId, name: "transcript-provider", status: "active", activeHash: "provider-v1" } });
     const tools = Object.values(declaration.endpoints).map(name => ({ name, description: name, visibility: ["kernel"], parameters: { type: "object", properties: name === "transcript" ? { sessionDir: { type: "string" }, limit: { type: "number" } } : {} }, output: {} }));
-    backend.activeHash = await installTestModuleVersion(ports, backend, moduleManifestSchema.parse({ name: backend.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.register"], tools }));
+    backend.activeHash = await installTestModuleVersion(ports, backend, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: backend.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.register"], tools }));
     await registerAgentProvider(ports, workspaceId, { kind: "module", module: backend.name, moduleId: backend.id, hash: backend.activeHash! }, declaration);
     const owner = await db.module.create({ data: { workspaceId, name: "web-read-fixture", status: "active", activeHash: "web-v1" } });
-    owner.activeHash = await installTestModuleVersion(ports, owner, moduleManifestSchema.parse({ name: owner.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run", "agent.read"] }));
+    owner.activeHash = await installTestModuleVersion(ports, owner, moduleManifestSchema.parse({ manifestVersion: 1, version: "0.1.0", name: owner.name, entry: "index.ts", tests: ["test.ts"], keepAlive: true, effects: [], uses: ["agent.run", "agent.read"] }));
     const caller = { kind: "module" as const, module: owner.name, moduleId: owner.id, hash: owner.activeHash! };
     const invoke = (name: string, args: Record<string, unknown>, key = name) => {
       calls.push({ name, args });
