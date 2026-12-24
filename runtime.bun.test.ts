@@ -6,7 +6,7 @@ import { createScriptSandbox } from "../Chrona/packages/host/src/runtime/script-
 import { appOverview } from "./app-overview";
 import { validate } from "./validation";
 
-test("[MCP-002] [MCP-004] [MCP-006] MCP release passes its real SDK HTTP harness offline in temporary data", async () => {
+test("[MCP-002] [MCP-004] [MCP-006] [MCP-018] MCP release passes its real SDK HTTP harness offline in temporary data", async () => {
   const dataDir = await mkdtemp("/tmp/chrona-mcp-current-");
   try {
     const code = join(import.meta.dir, "../release/mcp"), appData = join(dataDir, "data"), content = join(dataDir, "content");

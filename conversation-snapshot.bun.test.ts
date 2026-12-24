@@ -33,7 +33,7 @@ async function fixture(create = createAgentConversations, source: "web" | "mcp" 
 }
 
 for (const [label, create, source] of [
-  ["shared", createAgentConversations, "web"], ["web", createAgentConversations, "web"], ["mcp", createAgentConversations, "mcp"], ["qq", createAgentConversations, "qq"],
+  ["web", createAgentConversations, "web"], ["mcp", createAgentConversations, "mcp"], ["qq", createAgentConversations, "qq"],
 ] as const) test(`${label}: snapshot is bounded persisted history with no calls, replies or file mutation`, async () => {
   const f = await fixture(create, source), before = await f.disk();
   const snapshot = await f.app.snapshot(f.saved.id);
@@ -129,4 +129,25 @@ test("history cursor reaches every older message and rejects foreign cursors", a
   expect(older.messages.map(message => message.id)).toEqual(f.saved.messages.slice(0, 37).map(message => message.id));
   expect(older.nextCursor).toBeNull();
   await expect(f.app.snapshot(f.saved.id, { cursor: "foreign" })).rejects.toMatchObject({ code: "invalid" });
+});
+
+test("[MCP-017] mixed journals exclude foreign conversations from reads, writes and background refresh", async () => {
+  const f = await fixture(createAgentConversations, "mcp");
+  const foreign = session("web");
+  const wrongSource = { ...session("qq"), id: "mcp-agent:foreign" };
+  await writeFile(f.path, JSON.stringify({ sessions: [foreign, wrongSource, f.saved] }));
+  const db = new Database(f.path);
+  try { db.query("UPDATE conversations SET id=? WHERE id=?").run("mcp-agent:wrong-row", f.saved.id); }
+  finally { db.close(); }
+  const before = await f.disk();
+  expect(await f.app.list()).toEqual([]);
+  expect(await f.app.runs()).toEqual([]);
+  expect(await f.app.poll()).toBe(false);
+  for (const { id } of [foreign, wrongSource]) {
+    await expect(f.app.session(id)).rejects.toMatchObject({ code: "not_found" });
+    await expect(f.app.update(id, { title: "Not ours" })).rejects.toMatchObject({ code: "not_found" });
+  }
+  await expect(f.app.interrupt("run-legacy")).rejects.toMatchObject({ code: "not_found" });
+  expect(f.calls).toEqual([]);
+  expect(await f.disk()).toEqual(before);
 });

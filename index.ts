@@ -27,23 +27,14 @@ function schedulePoll() {
 }
 onDisconnect(() => { disconnected = true; clearTimeout(pollTimer); });
 schedulePoll();
-async function ownedSession(id: unknown) {
-  const session = id as string;
-  if (!await conversations.owns(session)) throw Object.assign(new Error("MCP conversation not found"), { code: "not_found" });
-  return session;
-}
 async function ask(args: Args) {
-  const session = args.sessionId === undefined ? undefined : await ownedSession(args.sessionId);
-  const sent = await conversations.send({ session, key: args.key as string | undefined, text: args.text, requestKey: args.requestKey as string | undefined });
+  const sent = await conversations.send({ session: args.sessionId as string | undefined, key: args.key as string | undefined, text: args.text, requestKey: args.requestKey as string | undefined });
   try {
     const until = Date.now() + 120000;
     while (Date.now() < until) {
-      const run = await conversations.execution(sent.sessionId);
+      const run = await conversations.execution(sent.sessionId, sent.runId);
       if (run?.runId !== sent.runId) return { ...sent, status: "pending" };
-      if (!run.active && !run.replyPending) {
-        const snapshot = await conversations.snapshot(sent.sessionId);
-        return { ...sent, reply: snapshot.messages.findLast(message => message.direction === "out" && message.execution?.runId === sent.runId)?.text ?? null, status: run.status };
-      }
+      if (!run.active && !run.replyPending) return { ...sent, reply: run.reply, status: run.status };
       if (run.status === "unknown") return { ...sent, status: "unknown" };
       await Bun.sleep(1000);
     }
@@ -73,16 +64,16 @@ async function discoveredCall(args: Args) {
 const tools: McpTool[] = [
   { name: "chrona_today", description: "The Web application's current owner overview, when its exact user tool is available.", inputSchema: schema(), run: () => discoveredCall({ name: "web.today" }) },
   { name: "chrona_sessions", description: "List only this MCP application's conversations, optionally filtered by status.", inputSchema: schema({ status: { type: "string", enum: ["active", "ended"] } }), run: async ({ status }) => (await conversations.list()).filter(session => !status || session.status === status) },
-  { name: "chrona_session", description: "Read an MCP-owned conversation.", inputSchema: schema({ sessionId: str() }, ["sessionId"]), run: async ({ sessionId }) => conversations.session(await ownedSession(sessionId)) },
-  { name: "chrona_session_update", description: "Rename or end an MCP-owned conversation.", inputSchema: schema({ sessionId: str(), title: { type: "string", minLength: 1, maxLength: 200 }, status: { type: "string", enum: ["ended"] } }, ["sessionId"]), run: async ({ sessionId, title, status }) => conversations.update(await ownedSession(sessionId), { title: title as string | undefined, status: status as "ended" | undefined }) },
+  { name: "chrona_session", description: "Read an MCP-owned conversation.", inputSchema: schema({ sessionId: str() }, ["sessionId"]), run: ({ sessionId }) => conversations.session(sessionId as string) },
+  { name: "chrona_session_update", description: "Rename or end an MCP-owned conversation.", inputSchema: schema({ sessionId: str(), title: { type: "string", minLength: 1, maxLength: 200 }, status: { type: "string", enum: ["ended"] } }, ["sessionId"]), run: ({ sessionId, title, status }) => conversations.update(sessionId as string, { title: title as string | undefined, status: status as "ended" | undefined }) },
   { name: "chrona_session_new", description: "End the active MCP conversation for a key; the next message starts a new one.", inputSchema: schema({ key: str() }, ["key"]), run: async ({ key }) => { const session = (await conversations.list()).find(session => session.key === key && session.status === "active"); return session ? conversations.update(session.id, { status: "ended" }) : { status: "no_active_session" }; } },
   { name: "chrona_session_messages", description: "Read a page of MCP-owned conversation history. Follow nextCursor to read earlier messages.", inputSchema: schema({ sessionId: str(), cursor: str(), limit: { type: "integer", minimum: 1, maximum: 100 } }, ["sessionId"]), run: async ({ sessionId, cursor, limit }) => {
-    const page = await conversations.snapshot(await ownedSession(sessionId), { cursor: cursor as string | undefined, limit: limit as number | undefined });
+    const page = await conversations.snapshot(sessionId as string, { cursor: cursor as string | undefined, limit: limit as number | undefined });
     return { items: page.messages, nextCursor: page.nextCursor };
   } },
-  { name: "chrona_session_transcript", description: "Read the latest turn's bounded transcript from an MCP-owned conversation.", inputSchema: schema({ sessionId: str() }, ["sessionId"]), run: async ({ sessionId }) => conversations.transcript(await ownedSession(sessionId)) },
+  { name: "chrona_session_transcript", description: "Read the latest turn's bounded transcript from an MCP-owned conversation.", inputSchema: schema({ sessionId: str() }, ["sessionId"]), run: ({ sessionId }) => conversations.transcript(sessionId as string) },
   { name: "chrona_chat", description: "Send a user message to an MCP conversation or start one; wait for its foreground Agent reply. Reuse requestKey for the same message.", inputSchema: schema({ text: { type: "string", minLength: 1, maxLength: 20000 }, sessionId: str(), key: { type: "string", minLength: 1, maxLength: 200 }, requestKey: { type: "string", minLength: 1, maxLength: 200 } }, ["text"]), run: ask },
-  { name: "chrona_runs", description: "Read only the runs owned by MCP conversations.", inputSchema: schema({ sessionId: str() }), run: async ({ sessionId }) => { if (sessionId !== undefined) await ownedSession(sessionId); return (await conversations.runs()).filter(run => !sessionId || run.sessionId === sessionId); } },
+  { name: "chrona_runs", description: "Read only the runs owned by MCP conversations.", inputSchema: schema({ sessionId: str() }), run: ({ sessionId }) => conversations.runs(sessionId as string | undefined) },
   { name: "chrona_run_answer", description: "Answer an MCP run's question only with the user's decision.", destructive: true, inputSchema: schema({ interactionId: str(), decision: { type: "string", enum: ["submit", "cancel"] }, value: { type: ["boolean", "integer", "string"] } }, ["interactionId", "decision"]), run: async ({ interactionId, decision, value }) => { await conversations.poll(); return conversations.answer(interactionId as string, decision === "cancel" ? { decision } : { decision, value }); } },
   { name: "chrona_run_cancel", description: "Interrupt one MCP-owned run, preserving completed work.", inputSchema: schema({ runId: str() }, ["runId"]), run: ({ runId }) => conversations.interrupt(runId as string) },
   { name: "chrona_modules", description: "Read installed application identities and lifecycle facts.", inputSchema: schema(), run: () => readItems(call, "modules.list", { detail: true }) },

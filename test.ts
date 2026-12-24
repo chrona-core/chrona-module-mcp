@@ -58,8 +58,8 @@ const module = await startModule("index.ts", { stubs: Object.fromEntries([
     if (diagnosticsUnavailable) throw new Error("Fixture diagnostics unavailable");
     return { items: args.moduleId ? args.moduleId === diagnostic.moduleId ? [{ ...diagnostic, incidents: [incident] }] : [] : [diagnostic], nextCursor: null };
   }),
-  routed("agent.run", () => ({ contextId: "context-mcp", runId: "run-mcp", status: "queued", active: true })),
-  routed("agent.read", () => ({ run: { runId: "run-mcp", contextId: "context-mcp", status: "finished", active: false }, items: [], nextCursor: null, ended: true, transcript: [{ at: "2026-11-08T00:00:00Z", kind: "text", text: "done" }], interactions: [{ id: "i1", status: "pending" }] })),
+  routed("agent.run", args => ({ contextId: "context-mcp", runId: args.prompt === "next" ? "run-next" : "run-mcp", status: "queued", active: true })),
+  routed("agent.read", ({ runId }) => ({ run: { runId, contextId: "context-mcp", status: "finished", active: false }, items: [], nextCursor: null, ended: true, transcript: [{ at: "2026-11-08T00:00:00Z", kind: "text", text: runId === "run-next" ? "later" : "done" }], interactions: [{ id: "i1", status: "pending" }] })),
   routed("agent.write", () => ({ accepted: true })), routed("agent.stop", () => ({ runId: "run-mcp", contextId: "context-mcp", status: "finished", active: false, stopConfirmed: true })), routed("approvals.resolve"), routed("approvals.list", () => ({ items: [], nextCursor: null })), routed("activity.records", () => ({ items: [], before: null })),
   routed("planning.search", args => args), routed("files.list", () => ["file"]), routed("web.today", () => ({ approvals: [] })), routed("notify.list", () => ({ items: [] })),
   routed("author.prepare", args => ({ kind: "material-only", execution: { supported: false }, admission: { requestKey: (args.input as Args).requestKey, submitter: { moduleId: "author-id", hash: "a".repeat(64) }, target: newTarget } })),
@@ -246,6 +246,12 @@ try {
   assert.deepEqual(calls.at(-1), ["agent.stop", { runId: "run-mcp" }]);
   assert.equal((await tool("chrona_run_cancel", { runId: "foreign-run" })).isError, true);
   assert.equal((await tool("chrona_run_answer", { interactionId: "foreign-question", decision: "cancel" })).isError, true);
+  // [MCP-018] Replaying a request after another turn returns the original Run and reply.
+  assert.equal((await json("chrona_chat", { text: "next", key: "one", requestKey: "message-two" })).reply, "later");
+  const replay = await json("chrona_chat", { text: "hi", key: "one", requestKey: "message-one" });
+  assert.equal(replay.runId, reply.runId);
+  assert.equal(replay.reply, reply.reply);
+  assert.equal(calls.filter(([target]) => target === "agent.run").length, starts + 1);
   await json("chrona_session_update", { sessionId: reply.sessionId, title: "Renamed" });
   assert.equal((await json("chrona_session", { sessionId: reply.sessionId })).title, "Renamed");
   assert.equal((await json("chrona_session_new", { key: "one" })).status, "ended");

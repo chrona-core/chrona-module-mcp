@@ -23,9 +23,7 @@ type SendInput = { session?: string; key?: string; text: unknown; requestKey?: s
 type TextInput = SendInput & { text: string };
 type SendRequest = { input: TextInput; key: string; identity: string };
 type PromptedSend = SendRequest & { prompt: string };
-type ContinueInput = { runId: string; requestKey: string };
 const failure = (code: string, message: string) => Object.assign(new Error(message), { code });
-export const isAgentConversation = (id: string) => /^(web|mcp|qq)-agent:/.test(id);
 
 function isRunRequest(input: unknown): input is RunRequest {
   if (!input || typeof input !== "object") return false;
@@ -42,8 +40,8 @@ function journalDatabase(dataDir: string) {
   db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, data TEXT NOT NULL CHECK(json_valid(data)))");
   return db;
 }
-type Selection = { key?: string; requestKey?: string; messageId?: string; externalId?: string; runId?: string; questionId?: string; summaries?: boolean };
-async function load(dataDir: string, id?: string, selection: Selection = {}): Promise<State> {
+type Selection = { key?: string; requestKey?: string; runId?: string; questionId?: string; summaries?: boolean };
+async function load({ dataDir, source }: Runtime, id?: string, selection: Selection = {}): Promise<State> {
   const path = join(dataDir, "conversations", "sessions.sqlite");
   if (!existsSync(path)) {
     if (existsSync(join(dataDir, "conversations", "state.json"))) throw failure("conflict", "Legacy conversation storage requires an explicit offline migration; refusing to start an empty journal");
@@ -57,17 +55,23 @@ async function load(dataDir: string, id?: string, selection: Selection = {}): Pr
     const clauses: string[] = [], values: string[] = [];
     if (id !== undefined) { clauses.push("id=?"); values.push(id); }
     if (selection.key !== undefined) { clauses.push("json_extract(data,'$.key')=? AND json_extract(data,'$.status')='active'"); values.push(selection.key); }
-    for (const [field, paths] of Object.entries({ requestKey: ["turns", "key"], messageId: ["messages", "id"], externalId: ["messages", "externalId"], runId: ["turns", "runId"] })) {
-      const value = selection[field as keyof Selection];
-      if (typeof value === "string") { clauses.push(`EXISTS(SELECT 1 FROM json_each(data,'$.${paths[0]}') WHERE json_extract(value,'$.${paths[1]}')=?)`); values.push(value); }
+    if (selection.requestKey !== undefined) {
+      clauses.push("EXISTS(SELECT 1 FROM json_each(data,'$.turns') WHERE json_extract(value,'$.key')=?)",
+        "EXISTS(SELECT 1 FROM json_each(data,'$.messages') WHERE json_extract(value,'$.requestKey')=?)");
+      values.push(selection.requestKey, selection.requestKey);
+    }
+    if (selection.runId !== undefined) {
+      clauses.push("EXISTS(SELECT 1 FROM json_each(data,'$.turns') WHERE json_extract(value,'$.runId')=?)");
+      values.push(selection.runId);
     }
     if (selection.questionId !== undefined) {
       clauses.push("EXISTS(SELECT 1 FROM json_each(data,'$.turns') t, json_each(t.value,'$.interactions') q WHERE json_extract(q.value,'$.id')=?)"); values.push(selection.questionId);
     }
     const projected = "CASE WHEN ? THEN json_remove(data,'$.messages','$.turns') ELSE data END";
-    const where = clauses.length ? ` WHERE ${clauses.map(clause => `(${clause})`).join(" OR ")}` : "";
-    rows = db.query<{ id: string; data: string }, (number | string)[]>(`SELECT id, ${projected} AS data FROM conversations${where} ORDER BY rowid`)
-      .all(Number(!!selection.summaries), ...values);
+    const where = clauses.length ? ` AND (${clauses.join(" OR ")})` : "";
+    rows = db.query<{ id: string; data: string }, (number | string)[]>(`SELECT id, ${projected} AS data FROM conversations
+      WHERE id GLOB ? AND json_extract(data,'$.source')=? AND json_extract(data,'$.id')=id${where} ORDER BY rowid`)
+      .all(Number(!!selection.summaries), `${source}-agent:*`, source, ...values);
   }
   finally { db.close(); }
   const state = { sessions: rows.map(row => JSON.parse(row.data)) } as { sessions: (Conversation | null)[] };
@@ -75,7 +79,7 @@ async function load(dataDir: string, id?: string, selection: Selection = {}): Pr
   return state as State;
 }
 function validSession(session: Conversation | null, summary: boolean) {
-  if (!session || !isAgentConversation(session.id)) return false;
+  if (!session) return false;
   if (!summary && (!Array.isArray(session.messages) || !Array.isArray(session.turns))) return false;
   if (summary) return true;
   for (const turn of session.turns) {
@@ -107,26 +111,21 @@ async function save(dataDir: string, state: State) {
 
 function owned(state: State, id: string) {
   const session = state.sessions.find(s => s.id === id);
-  if (!session) throw failure("not_found", "Web conversation not found");
+  if (!session) throw failure("not_found", "MCP conversation not found");
   return session;
 }
 const result = (session: Conversation, turn: Turn, message: Message) => ({ sessionId: session.id, messageId: message.id, runId: turn.runId ?? null, queued: turn.status === "queued" });
 async function conversationTools({ tools, call }: Runtime) {
   if (tools) return [...new Set(tools)];
-  // App tool discovery never grants more than Web itself may call. No identity or host paths in arguments.
-  const apps = { items: await readItems<{ id: string; name: string }>(call, "modules.list", { limit: 100 }) };
-  const excluded = new Set(apps.items.filter(app => ["agent", "web", "qq", "mcp"].includes(app.name)).map(app => app.id));
+  const apps = await readItems<{ id: string; name: string }>(call, "modules.list", { limit: 100 });
+  const excluded = new Set(apps.filter(app => ["agent", "web", "qq", "mcp"].includes(app.name)).map(app => app.id));
+  const available = await readItems<{ target: Target; moduleId?: string }>(call, "modules.tools", { audience: "user", limit: 100 });
   const selected: Target[] = [], seen = new Set<string>();
-  let cursor: string | null = null;
-  do {
-    const page = await call("modules.tools", { audience: "user", limit: 100, ...(cursor ? { cursor } : {}) }) as { items: { target: Target; moduleId?: string }[]; nextCursor: string | null };
-    for (const item of page.items) {
-      const target = typeof item.target === "string" && item.moduleId ? { moduleId: item.moduleId, tool: item.target.slice(item.target.indexOf(".") + 1) } : item.target;
-      const identity = JSON.stringify(target);
-      if ((typeof target === "string" ? !target.startsWith("agent.") : !excluded.has(target.moduleId)) && !seen.has(identity)) { selected.push(target); seen.add(identity); }
-    }
-    cursor = page.nextCursor;
-  } while (cursor);
+  for (const item of available) {
+    const target = typeof item.target === "string" && item.moduleId ? { moduleId: item.moduleId, tool: item.target.slice(item.target.indexOf(".") + 1) } : item.target;
+    const identity = JSON.stringify(target);
+    if ((typeof target === "string" ? !target.startsWith("agent.") : !excluded.has(target.moduleId)) && !seen.has(identity)) { selected.push(target); seen.add(identity); }
+  }
   return selected;
 }
 async function start(options: Runtime, state: State, session: Conversation, turn: Turn) {
@@ -161,39 +160,39 @@ function applyRunView(turn: Turn, run: AgentReadPage["run"]) {
   turn.status = run.status; turn.active = run.active || ["queued", "running", "unknown"].includes(run.status);
   turn.reason = terminalReason(run.status);
 }
+function applyTranscript(turn: Turn, page: AgentReadPage, before?: string) {
+  // Provider transcripts may span successive Runs. Preserve the next turn's boundary.
+  if (page.transcript) turn.transcript = before === undefined ? page.transcript : page.transcript.filter(item => Date.parse(item.at) < Date.parse(before));
+}
 function applyReadPage(turn: Turn, page: AgentReadPage, before?: string) {
   applyRunView(turn, page.run);
   for (const item of page.items) {
     const payload = item.payload as { type?: string; value?: { phase?: unknown } } | null;
     if (payload?.type === "progress" && typeof payload.value?.phase === "string") turn.phase = payload.value.phase;
   }
-  // Provider transcripts may span successive Runs; preserve the next turn's boundary.
-  if (page.transcript) turn.transcript = before === undefined ? page.transcript : page.transcript.filter(item => Date.parse(item.at) < Date.parse(before));
+  applyTranscript(turn, page, before);
   turn.interactions = page.interactions;
   captureApplicationDelivery(turn, page.items);
 }
 async function readTranscript(call: Call, turn: Turn, before?: string, eventView = false) {
   try {
+    const cursorKey = eventView ? "eventCursor" : "cursor";
     let page: AgentReadPage;
     let more: boolean;
-    if (eventView) {
-      do {
-        page = await call("agent.read", { runId: turn.runId, view: "events", ...(turn.eventCursor ? { cursor: turn.eventCursor } : {}), limit: 100 }) as AgentReadPage;
-        applyReadPage(turn, page);
-        more = page.items.length === 100 && !!page.nextCursor && page.nextCursor !== turn.eventCursor;
-        if (page.nextCursor) turn.eventCursor = page.nextCursor;
-      } while (more);
-      if (turn.active) return false;
-      page = await call("agent.read", { runId: turn.runId, limit: 100 }) as AgentReadPage;
-      if (page.transcript) turn.transcript = before === undefined ? page.transcript : page.transcript.filter(item => Date.parse(item.at) < Date.parse(before));
-      return page.transcript !== undefined;
-    }
     do {
-      page = await call("agent.read", { runId: turn.runId, ...(turn.cursor ? { cursor: turn.cursor } : {}), limit: 100 }) as typeof page;
+      const cursor = turn[cursorKey];
+      page = await call("agent.read", { runId: turn.runId, ...(eventView && { view: "events" }), ...(cursor && { cursor }), limit: 100 }) as AgentReadPage;
       applyReadPage(turn, page, before);
-      more = page.items.length === 100 && !!page.nextCursor && page.nextCursor !== turn.cursor;
-      if (page.nextCursor) turn.cursor = page.nextCursor;
+      more = page.items.length === 100 && !!page.nextCursor && page.nextCursor !== cursor;
+      if (page.nextCursor) turn[cursorKey] = page.nextCursor;
     } while (more);
+    if (eventView) {
+      if (turn.active) return false;
+      // The normalized read supplies only the final transcript. Keep the event cursor and delivery facts.
+      page = await call("agent.read", { runId: turn.runId, limit: 100 }) as AgentReadPage;
+      applyRunView(turn, page.run);
+      applyTranscript(turn, page, before);
+    }
     return page.transcript !== undefined;
   } catch {
     // Normalized reads can fail while fetching the Provider transcript, hiding the durable Run view.
@@ -280,7 +279,7 @@ function sendIdentity(input: TextInput, key: string) {
   return JSON.stringify([input.text, input.attachments ?? [], input.quotedExternalId ?? null]);
 }
 function findConversation(state: State, input: TextInput, key: string) {
-  return input.session ? owned(state, input.session) : state.sessions.find(s => s.turns.some(turn => turn.key === key)) ?? (input.key ? state.sessions.find(s => s.key === input.key && s.status === "active") : undefined);
+  return input.session ? owned(state, input.session) : state.sessions.find(s => s.turns.some(turn => turn.key === key) || s.messages.some(message => message.requestKey === key)) ?? (input.key ? state.sessions.find(s => s.key === input.key && s.status === "active") : undefined);
 }
 function assertSendIdentity(previous: { text: string; input?: string }, { input, identity }: SendRequest) {
   if (previous.text !== input.text || (previous.input !== undefined && previous.input !== identity)) throw failure("conflict", "Web message request identity changed");
@@ -327,38 +326,14 @@ async function continueActiveTurn(options: Runtime, state: State, session: Conve
   message.delivery = "accepted"; await save(options.dataDir, state);
   return { sessionId: session.id, messageId: message.id, runId: active.runId, queued: false };
 }
-async function enqueueTurn(options: Runtime, state: State, session: Conversation, { input, key, identity, prompt }: PromptedSend, continuationOf?: string) {
+async function enqueueTurn(options: Runtime, state: State, session: Conversation, { input, key, identity, prompt }: PromptedSend) {
   const { now } = options;
   const at = now().toISOString(), id = randomUUID();
   const message: Message = { id, direction: "in", text: input.text, createdAt: at, externalId: input.requestKey, attachments: input.attachments ?? [] };
-  const turn: Turn = { id, key, continuationOf, text: input.text, prompt, input: identity, attachments: (input.attachments ?? []).flatMap(file => file && typeof file === "object" && "ref" in file && typeof file.ref === "string" ? [file.ref] : []), at, status: "pending", active: true, baseline: session.turns.at(-1)?.transcript ?? [], transcript: [], interactions: [] };
+  const turn: Turn = { id, key, text: input.text, prompt, input: identity, attachments: (input.attachments ?? []).flatMap(file => file && typeof file === "object" && "ref" in file && typeof file.ref === "string" ? [file.ref] : []), at, status: "pending", active: true, baseline: session.turns.at(-1)?.transcript ?? [], transcript: [], interactions: [] };
   session.messages.push(message); session.turns.push(turn); session.lastActivityAt = at;
   await save(options.dataDir, state); await start(options, state, session, turn);
   return result(session, turn, message);
-}
-
-function validateContinueInput(input: ContinueInput) {
-  if (typeof input.requestKey !== "string" || !input.requestKey || input.requestKey.length > 200 || typeof input.runId !== "string" || !input.runId) throw failure("invalid", "继续请求参数无效。");
-}
-async function continueConversation(options: Runtime, id: string, input: ContinueInput) {
-  const { dataDir } = options;
-  validateContinueInput(input);
-  const state = await load(dataDir, id), session = owned(state, id);
-  const previous = session.turns.find(turn => turn.key === input.requestKey);
-  if (previous) {
-    if (previous.continuationOf !== input.runId) throw failure("conflict", "继续请求身份已变化。");
-    if (!previous.runId) await start(options, state, session, previous);
-    return result(session, previous, session.messages.find(message => message.id === previous.id)!);
-  }
-  if (session.messages.some(message => message.requestKey === input.requestKey)) throw failure("conflict", "继续请求身份已用于其他消息。");
-  const turn = session.turns.at(-1);
-  if (session.status !== "active" || !turn?.runId || turn.runId !== input.runId) throw failure("conflict", "会话状态已变化，请刷新后核对。");
-  await refresh(options, state, session, turn);
-  if (session.turns.some(item => item.active) || !execution(turn)?.canContinue) throw failure("conflict", "会话仍在处理、停止尚未确认，或当前执行不能继续。");
-  const text = "继续处理：先核对上次执行结果，再完成尚未完成的工作。";
-  const request = { input: { session: id, text, requestKey: input.requestKey }, key: input.requestKey, identity: JSON.stringify(["continue", input.runId]) };
-  const prompt = `${text}\nPrevious run: ${turn.runId}; status: ${turn.status}. Preserve the original request and conversation history. Inspect the current state and prior tool outcomes before taking further action. Do not replay the whole previous run. Never repeat actions with unknown effects; ask the user if their outcomes cannot be verified. Continue only the work already authorized.`;
-  return enqueueTurn(options, state, session, { ...request, prompt }, input.runId);
 }
 
 function pendingExecution(turn: Turn): Execution {
@@ -367,18 +342,6 @@ function pendingExecution(turn: Turn): Execution {
     ? { ...base, runId: turn.continuationOf, pendingContinuation: { runId: turn.continuationOf, requestKey: turn.key } }
     : { ...base, runId: `pending:${turn.id}`, pendingAdmission: { requestKey: turn.key } };
 }
-async function reconcileAdmission(options: Runtime, id: string, input: { requestKey: string }) {
-  if (typeof input.requestKey !== "string" || !input.requestKey || input.requestKey.length > 200) throw failure("invalid", "核对消息请求参数无效。");
-  const state = await load(options.dataDir, id), session = owned(state, id);
-  const turn = session.turns.find(item => item.key === input.requestKey);
-  if (!turn || turn.continuationOf) throw failure("not_found", "待核对的消息请求不存在。");
-  if (!turn.runId) {
-    if (session.status !== "active" || session.turns.at(-1) !== turn) throw failure("conflict", "会话状态已变化，请刷新后核对。");
-    await start(options, state, session, turn);
-  }
-  return result(session, turn, session.messages.find(message => message.id === turn.id)!);
-}
-
 type HistoryInput = { cursor?: string; limit?: number };
 function messagePage(session: Conversation, { cursor, limit = 100 }: HistoryInput = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw failure("invalid", "History limit must be between 1 and 100");
@@ -388,10 +351,9 @@ function messagePage(session: Conversation, { cursor, limit = 100 }: HistoryInpu
   return { items, nextCursor: start > 0 ? items[0]!.id : null };
 }
 /** Read only the entry-owned persisted journal; never refresh execution or delivery. */
-async function historySnapshot({ dataDir, source }: Runtime, id: string, input: HistoryInput = {}) {
-  if (typeof id !== "string" || !id.startsWith(`${source}-agent:`)) throw failure("not_found", "Web conversation not found");
-  const session = owned(await load(dataDir, id), id);
-  if (session.source !== source) throw failure("not_found", "Web conversation not found");
+async function historySnapshot(options: Runtime, id: string, input: HistoryInput = {}) {
+  if (typeof id !== "string") throw failure("not_found", "Conversation not found");
+  const session = owned(await load(options, id), id);
   const turn = session.turns.at(-1), view = turn ? execution(turn) : null;
   const { title, status, createdAt, lastActivityAt } = session;
   const page = messagePage(session, input);
@@ -402,10 +364,10 @@ async function historySnapshot({ dataDir, source }: Runtime, id: string, input: 
   };
 }
 
-/** Business sessions and reply delivery are Web data. Agent owns only execution/context controls. */
+/** Only the entry that owns a conversation may refresh its runs or deliver its replies. */
 export function createAgentConversations(inputOptions: Options) {
   const options: Runtime = { ...inputOptions, now: inputOptions.now ?? (() => new Date()), source: inputOptions.source ?? "web" };
-  const { dataDir, now, source, call } = options;
+  const { dataDir, source, call } = options;
   let queue = Promise.resolve<unknown>(undefined);
   function serial<T>(work: () => Promise<T>): Promise<T> {
     const next = queue.then(work);
@@ -415,11 +377,11 @@ export function createAgentConversations(inputOptions: Options) {
   return {
     // SQLite readers see committed session rows; snapshots need not wait behind
     // network checks in the writer queue.
-    list: async () => (await load(dataDir, undefined, { summaries: true })).sessions.map(({ messages: _messages, turns: _turns, ...session }) => session).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt)),
-    session: async (id: string) => { const { messages: _messages, turns: _turns, ...session } = owned(await load(dataDir, id), id); return session; },
+    list: async () => (await load(options, undefined, { summaries: true })).sessions.map(({ messages: _messages, turns: _turns, ...session }) => session).sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt)),
+    session: async (id: string) => { const { messages: _messages, turns: _turns, ...session } = owned(await load(options, id), id); return session; },
     snapshot: (id: string, input?: HistoryInput) => historySnapshot(options, id, input),
     update: (id: string, input: { title?: string; status?: "ended" }) => serial(async () => {
-      const state = await load(dataDir, id), session = owned(state, id);
+      const state = await load(options, id), session = owned(state, id);
       if (input.title !== undefined) { if (!input.title.trim() || input.title.length > 200) throw failure("invalid", "Title must contain 1–200 characters"); session.title = input.title; }
       if (input.status === "ended") {
         for (const turn of session.turns.filter(turn => turn.active)) await refresh(options, state, session, turn);
@@ -428,34 +390,25 @@ export function createAgentConversations(inputOptions: Options) {
       }
       await save(dataDir, state); return { id: session.id, title: session.title, status: session.status };
     }),
-    owns: async (id: string) => (await load(dataDir, id)).sessions.some(session => session.id === id),
     messages: (id: string, input?: HistoryInput) => serial(async () => {
-      const state = await load(dataDir, id), session = owned(state, id);
+      const state = await load(options, id), session = owned(state, id);
       await refreshSession(deliveryOperation(options), state, session);
       return messagePage(session, input).items;
     }),
-    execution: (id: string) => serial(async () => {
-      const state = await load(dataDir, id), session = owned(state, id), turn = session.turns.at(-1);
+    execution: (id: string, runId?: string | null) => serial(async () => {
+      const state = await load(options, id), session = owned(state, id);
+      const turn = runId ? session.turns.find(item => item.runId === runId) : session.turns.at(-1);
       if (!turn) return null;
       await refreshSession(deliveryOperation(options), state, session);
-      if (!turn.runId) return pendingExecution(turn);
-      const view = execution(turn);
-      return view ? { ...view, canContinue: view.canContinue && session.status === "active" } : null;
+      const view = execution(turn) ?? pendingExecution(turn);
+      const reply = !view.active && session.messages.find(message => message.id === `reply:${turn.id}`);
+      return { ...view, canContinue: view.canContinue && session.status === "active", reply: reply ? reply.text : null };
     }),
-    continue: (id: string, input: ContinueInput) => serial(() => continueConversation(options, id, input)),
-    reconcile: (id: string, input: { requestKey: string }) => serial(() => reconcileAdmission(options, id, input)),
-    attachment: async (messageId: string, ref: string) => {
-      for (const session of (await load(dataDir, undefined, { messageId })).sessions) {
-        const message = session.messages.find(item => item.id === messageId);
-        if (message) return message.attachments.find(file => file && typeof file === "object" && "ref" in file && file.ref === ref);
-      }
-      return undefined;
-    },
-    transcript: async (id: string) => owned(await load(dataDir, id), id).turns.at(-1)?.transcript ?? [],
+    transcript: async (id: string) => owned(await load(options, id), id).turns.at(-1)?.transcript ?? [],
     send: (input: SendInput) => serial(async () => {
       validateText(input);
       const key = input.requestKey ?? randomUUID();
-      const state = await load(dataDir, input.session, input.session ? {} : { requestKey: key, ...(input.key ? { key: input.key } : {}) });
+      const state = await load(options, input.session, input.session ? {} : { requestKey: key, ...(input.key ? { key: input.key } : {}) });
       const request = { input, key, identity: sendIdentity(input, key) };
       let session = findConversation(state, input, key);
       if (session) {
@@ -467,35 +420,24 @@ export function createAgentConversations(inputOptions: Options) {
       const prepared = { ...request, prompt: messagePrompt(session, input) };
       return await continueActiveTurn(options, state, session, prepared) ?? enqueueTurn(options, state, session, prepared);
     }),
-    externalId: (messageId: string, externalId: string) => serial(async () => {
-      const state = await load(dataDir, undefined, { messageId, externalId }), message = state.sessions.flatMap(session => session.messages).find(message => message.id === messageId);
-      if (!message) throw failure("not_found", "Message not found");
-      if (message.externalId && message.externalId !== externalId) throw failure("conflict", "Message delivery identity changed");
-      if (state.sessions.some(session => session.messages.some(other => other.id !== messageId && other.externalId === externalId))) throw failure("conflict", "Delivery receipt already belongs to another message");
-      message.externalId = externalId; await save(dataDir, state); return { ok: true };
-    }),
-    record: (key: string, text: string, externalId: string) => serial(async () => {
-      if (!text || text.length > 8000 || !externalId || externalId.length > 200) throw failure("invalid", "Invalid delivered message");
-      const state = await load(dataDir, undefined, { key, externalId }), prior = state.sessions.flatMap(session => session.messages).find(message => message.externalId === externalId);
-      if (prior) { if (prior.text !== text) throw failure("conflict", "Delivery receipt content changed"); return { ok: true }; }
-      let session = state.sessions.find(session => session.key === key && session.status === "active");
-      if (!session) { const at = now().toISOString(); session = { id: `${source}-agent:${randomUUID()}`, key, source, status: "active", title: [...text].slice(0, 40).join(""), createdAt: at, lastActivityAt: at, messages: [], turns: [] }; state.sessions.push(session); }
-      const at = now().toISOString(); session.messages.push({ id: randomUUID(), direction: "out", text, externalId, createdAt: at, attachments: [] }); session.lastActivityAt = at;
-      await save(dataDir, state); return { ok: true };
-    }),
     poll: () => serial(async () => {
-      const state = await load(dataDir), operation = { ...deliveryOperation(options), background: true };
+      const state = await load(options), operation = { ...deliveryOperation(options), background: true };
       for (const session of state.sessions) await refreshSession(operation, { sessions: [session] }, session);
       return state.sessions.some(session => session.turns.some(turn => needsRefresh(session, turn) || hasPendingDelivery(turn)));
     }),
-    runs: async () => (await load(dataDir)).sessions.flatMap(session => session.turns.slice(-10).map(turn => ({ id: turn.runId, sessionId: session.id, sessionTitle: session.title, status: turn.status, active: turn.active, reason: turn.reason, phase: turn.phase, interactions: turn.interactions }))).filter(run => run.id),
+    runs: async (id?: string) => {
+      const state = await load(options, id);
+      const sessions = id ? [owned(state, id)] : state.sessions;
+      return sessions.flatMap(session => session.turns.slice(-10).map(turn => ({ id: turn.runId, sessionId: session.id, sessionTitle: session.title,
+        status: turn.status, active: turn.active, reason: turn.reason, phase: turn.phase, interactions: turn.interactions }))).filter(run => run.id);
+    },
     interrupt: (runId: string) => serial(async () => {
-      const state = await load(dataDir, undefined, { runId });
+      const state = await load(options, undefined, { runId });
       if (!state.sessions.some(session => session.turns.some(turn => turn.runId === runId))) throw failure("not_found", "Web run not found");
       return call("agent.stop", { runId }, { key: `${source}-stop:${runId}` });
     }),
     answer: (questionId: string, answer: unknown) => serial(async () => {
-      const state = await load(dataDir, undefined, { questionId }), turn = state.sessions.flatMap(session => session.turns).find(turn => turn.interactions.some(question => question.id === questionId));
+      const state = await load(options, undefined, { questionId }), turn = state.sessions.flatMap(session => session.turns).find(turn => turn.interactions.some(question => question.id === questionId));
       if (!turn?.runId) throw failure("not_found", "Web interaction not found");
       return call("agent.write", { runId: turn.runId, input: { kind: "answer", questionId, answer } }, { key: `${source}-answer:${questionId}` });
     }),
