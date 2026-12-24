@@ -1,19 +1,15 @@
 import { expect, test } from "bun:test";
-import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { moduleManifestSchema } from "@chrona/contracts/steward";
 import { createScriptSandbox } from "../Chrona/packages/host/src/runtime/script-sandbox";
 import { appOverview } from "./app-overview";
 import { validate } from "./validation";
 
-test("[MCP-002] [MCP-004] [MCP-006] MCP current source passes its real SDK HTTP harness offline in temporary data", async () => {
+test("[MCP-002] [MCP-004] [MCP-006] MCP release passes its real SDK HTTP harness offline in temporary data", async () => {
   const dataDir = await mkdtemp("/tmp/chrona-mcp-current-");
   try {
-    const code = join(dataDir, "mcp"), appData = join(dataDir, "data"), content = join(dataDir, "content");
-    await cp(import.meta.dirname, code, {
-      recursive: true,
-      filter: path => !path.split("/").some(part => [".git", ".serena"].includes(part)),
-    });
+    const code = join(import.meta.dir, "../release/mcp"), appData = join(dataDir, "data"), content = join(dataDir, "content");
     await mkdir(appData, { recursive: true });
     await mkdir(content, { recursive: true });
     const manifest = moduleManifestSchema.parse(JSON.parse(await readFile(join(code, "module.json"), "utf8")));
@@ -22,7 +18,7 @@ test("[MCP-002] [MCP-004] [MCP-006] MCP current source passes its real SDK HTTP 
       codeDir: code,
       dataDir: appData,
       contentDir: content,
-      entry: manifest.tests[0] ?? "test.ts",
+      resources: manifest.storage, entry: manifest.tests[0]!,
       input: {},
       timeoutMs: 30_000,
     });

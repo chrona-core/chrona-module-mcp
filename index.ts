@@ -4,7 +4,7 @@ import { redactSensitiveText } from "./redaction";
 import { appOverview, kernelNamespaces, systemApps } from "./app-overview";
 import { object, validate } from "./validation";
 import { mcpAuthentication, readMcpApiKey } from "./authentication";
-const apiKey = await readMcpApiKey(chrona.paths.data);
+import { storage } from "chrona/storage";
 
 type Args = Record<string, unknown>;
 const str = (description?: string) => ({ type: "string", minLength: 1, ...(description ? { description } : {}) });
@@ -12,7 +12,7 @@ const schema = (properties: Args = {}, required: string[] = []) => ({ type: "obj
 type McpTool = { name: string; description: string; inputSchema: Args; run(args: Args): Promise<unknown>; destructive?: boolean };
 type Contract = { target: string | { moduleId: string; tool: string }; label?: string; inputSchema: Args; moduleId?: string; hash?: string; policy?: "allow" | "ask" };
 const call = (target: string, args: Args = {}, options: { key?: string } = {}) => applicationCall(target, Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined)), options);
-const conversations = createAgentConversations({ source: "mcp", dataDir: chrona.paths.data, call, reply: () => {} });
+const conversations = createAgentConversations({ source: "mcp", dataDir: storage.resource("conversations", "tree"), call, reply: () => {} });
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let disconnected = false;
 function schedulePoll() {
@@ -133,6 +133,7 @@ function failureResponse(id: unknown, error: unknown) {
   return Response.json({ jsonrpc: "2.0", id, error: { code, message } });
 }
 chrona.serve(async (request: globalThis.Request) => {
+  const apiKey = await readMcpApiKey(() => chrona.secret({ name: "mcp_client" }));
   const rejection = mcpAuthentication(request, apiKey);
   if (rejection) return rejection;
   if (request.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });

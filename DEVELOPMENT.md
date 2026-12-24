@@ -4,6 +4,9 @@
 
 `agent-conversations.ts`、`delivery.ts` 及会话/交付测试属于本应用私有源码，可按本应用需求修改；`applicationCall` 与 `readItems` 由宿主 `chrona` SDK 提供。
 
-本轮仅迁移/编辑源码并做文件、导入、JSON 与 diff 静态检查；没有构建、编译、测试、lint、typecheck、安装、模型/服务调用、提交或推送。`vendor/`、既有运行/浏览器制品、`bun.lock`、`chrona-material.json`、材料 hash/pin 未因本轮源码修改而重算，旧制品不能证明这些修改已生效。后续发行须在授权构建后生成真实制品、锁与材料记录。
+构建离线运行包以供测试。客户端令牌由内核密钥 `mcp_client` 的 `apiKey` 提供，宿主须授权当前版本读取。每个 HTTP 请求在处理 JSON-RPC 前重新核验，密钥不可用返回 503，客户端凭据不匹配返回 401。测试只使用内存中的合成值。
 
-`authentication.ts` 在实际 HTTP 入口处理 JSON-RPC 前检查本应用客户端 Bearer。应用私有 dataDir 的 `mcp-host.json` 必须包含 `apiKey`，文件须 mode 600；这不继承 kernel 的 API key。缺失配置返回 503，缺失/错误客户端 key 返回 401；不把宿主内部 module token 当成用户凭据。离线 harness 只在临时应用数据写合成测试 key。
+```sh
+chrona package prepare . --cache ../build-cache
+chrona package build . ../release/mcp --cache ../build-cache
+```

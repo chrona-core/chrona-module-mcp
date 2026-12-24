@@ -1,8 +1,6 @@
 import { strict as assert } from "node:assert";
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { startModule, paths } from "chrona/testing";
-await writeFile(join(paths.data, "mcp-host.json"), JSON.stringify({ apiKey: "mcp-test-key" }));
+import { startModule } from "chrona/testing";
+let clientKey: string | undefined = "mcp-test-key";
 
 type Args = Record<string, unknown>;
 const calls: [string, Args][] = [];
@@ -41,6 +39,11 @@ const incident = { id: "original-failure", status: "open" };
 let diagnosticsUnavailable = false;
 const routed = (target: string, answer: (args: Args) => unknown = () => ({ ok: target })) => [target, (args: Args) => { calls.push([target, args]); return answer(args); }] as const;
 const module = await startModule("index.ts", { stubs: Object.fromEntries([
+  ["secrets.get", ({ name }: Args) => {
+    assert.equal(name, "mcp_client");
+    if (!clientKey) throw new Error("unavailable");
+    return { value: { apiKey: clientKey } };
+  }],
   routed("modules.tools", args => {
     if (args.target) {
       const requested = args.target;
@@ -82,10 +85,17 @@ const json = async (name: string, args: Args = {}) => {
   assert.deepEqual(result.structuredContent, value !== null && typeof value === "object" && !Array.isArray(value) ? value : { value });
   return value;
 };
-const forwarded = () => module.calls.filter((entry: { method: string }) => entry.method === "call");
+const forwarded = () => module.calls.filter(entry => entry.method === "call" && entry.params.target !== "secrets.get");
 try {
   const init = await rpc("initialize", { protocolVersion: "2099-01-01", capabilities: {}, clientInfo: { name: "test", version: "1" } });
   assert.equal(init.body.result.protocolVersion, "2025-06-18");
+  const previousCalls = calls.length;
+  clientKey = "replacement";
+  assert.equal((await rpc("tools/list")).status, 401);
+  clientKey = undefined;
+  assert.equal((await rpc("tools/list")).status, 503);
+  assert.equal(calls.length, previousCalls);
+  clientKey = "mcp-test-key";
   assert.match(init.body.result.instructions, /Metadata grants no admission or approval/);
   assert.equal((await raw({ jsonrpc: "2.0", method: "notifications/initialized" })).status, 202);
   assert.deepEqual(init.body.result.capabilities, { tools: {} });
