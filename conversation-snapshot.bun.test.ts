@@ -131,6 +131,29 @@ test("history cursor reaches every older message and rejects foreign cursors", a
   await expect(f.app.snapshot(f.saved.id, { cursor: "foreign" })).rejects.toMatchObject({ code: "invalid" });
 });
 
+test("[MCP-009] [MCP-018] a supplemental request in an older conversation cannot shadow another key's replay", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "chrona-mcp-replay-")); directories.push(dataDir);
+  const effects: string[] = [];
+  const restart = () => createAgentConversations({ dataDir, source: "mcp", tools: [], reply: () => {}, call: async (target, args = {}) => {
+    if (target === "agent.read") return { run: { runId: args.runId, status: "running", active: true }, items: [], interactions: [], nextCursor: null };
+    effects.push(target);
+    if (target === "agent.run") return { runId: `run-${effects.length}`, contextId: `context-${effects.length}`, status: "running", active: true };
+    if (target === "agent.write") return { accepted: true };
+    throw new Error(`Unexpected call: ${target}`);
+  } });
+  const app = restart(), message = { text: "same", requestKey: "x" };
+  const a = await app.send({ key: "A", text: "first", requestKey: "first" });
+  const b = await app.send({ key: "B", ...message });
+  const supplement = await app.send({ session: a.sessionId, ...message });
+  expect(supplement.runId).toBe(a.runId);
+  expect(await restart().send({ key: "B", ...message })).toEqual(b);
+  expect(await restart().send({ key: "A", ...message })).toEqual(supplement);
+  await expect(app.send({ key: "B", requestKey: "x", text: "changed" })).rejects.toMatchObject({ code: "conflict" });
+  const c = await app.send({ key: "C", ...message });
+  expect([a.sessionId, b.sessionId]).not.toContain(c.sessionId);
+  expect(effects).toEqual(["agent.run", "agent.run", "agent.write", "agent.run"]);
+});
+
 test("[MCP-017] mixed journals exclude foreign conversations from reads, writes and background refresh", async () => {
   const f = await fixture(createAgentConversations, "mcp");
   const foreign = session("web");

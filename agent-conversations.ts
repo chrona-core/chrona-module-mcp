@@ -54,10 +54,17 @@ async function load({ dataDir, source }: Runtime, id?: string, selection: Select
     if (version !== 0) throw failure("conflict", `Unsupported conversation storage version ${version}`);
     const clauses: string[] = [], values: string[] = [];
     if (id !== undefined) { clauses.push("id=?"); values.push(id); }
-    if (selection.key !== undefined) { clauses.push("json_extract(data,'$.key')=? AND json_extract(data,'$.status')='active'"); values.push(selection.key); }
     if (selection.requestKey !== undefined) {
-      clauses.push("EXISTS(SELECT 1 FROM json_each(data,'$.turns') WHERE json_extract(value,'$.key')=?)",
-        "EXISTS(SELECT 1 FROM json_each(data,'$.messages') WHERE json_extract(value,'$.requestKey')=?)");
+      const matches = [
+        "EXISTS(SELECT 1 FROM json_each(data,'$.turns') WHERE json_extract(value,'$.key')=?)",
+        "EXISTS(SELECT 1 FROM json_each(data,'$.messages') WHERE json_extract(value,'$.requestKey')=?)",
+      ];
+      if (selection.key !== undefined) {
+        clauses.push("json_extract(data,'$.key')=?");
+        values.push(selection.key);
+        matches.push("json_extract(data,'$.status')='active'");
+      }
+      clauses.push(`(${matches.join(" OR ")})`);
       values.push(selection.requestKey, selection.requestKey);
     }
     if (selection.runId !== undefined) {
@@ -68,7 +75,7 @@ async function load({ dataDir, source }: Runtime, id?: string, selection: Select
       clauses.push("EXISTS(SELECT 1 FROM json_each(data,'$.turns') t, json_each(t.value,'$.interactions') q WHERE json_extract(q.value,'$.id')=?)"); values.push(selection.questionId);
     }
     const projected = "CASE WHEN ? THEN json_remove(data,'$.messages','$.turns') ELSE data END";
-    const where = clauses.length ? ` AND (${clauses.join(" OR ")})` : "";
+    const where = clauses.length ? ` AND ${clauses.join(" AND ")}` : "";
     rows = db.query<{ id: string; data: string }, (number | string)[]>(`SELECT id, ${projected} AS data FROM conversations
       WHERE id GLOB ? AND json_extract(data,'$.source')=? AND json_extract(data,'$.id')=id${where} ORDER BY rowid`)
       .all(Number(!!selection.summaries), `${source}-agent:*`, source, ...values);
@@ -279,7 +286,9 @@ function sendIdentity(input: TextInput, key: string) {
   return JSON.stringify([input.text, input.attachments ?? [], input.quotedExternalId ?? null]);
 }
 function findConversation(state: State, input: TextInput, key: string) {
-  return input.session ? owned(state, input.session) : state.sessions.find(s => s.turns.some(turn => turn.key === key) || s.messages.some(message => message.requestKey === key)) ?? (input.key ? state.sessions.find(s => s.key === input.key && s.status === "active") : undefined);
+  if (input.session) return owned(state, input.session);
+  const prior = state.sessions.find(s => s.turns.some(turn => turn.key === key) || s.messages.some(message => message.requestKey === key));
+  return prior ?? (input.key ? state.sessions.find(s => s.status === "active") : undefined);
 }
 function assertSendIdentity(previous: { text: string; input?: string }, { input, identity }: SendRequest) {
   if (previous.text !== input.text || (previous.input !== undefined && previous.input !== identity)) throw failure("conflict", "Web message request identity changed");
@@ -408,7 +417,7 @@ export function createAgentConversations(inputOptions: Options) {
     send: (input: SendInput) => serial(async () => {
       validateText(input);
       const key = input.requestKey ?? randomUUID();
-      const state = await load(options, input.session, input.session ? {} : { requestKey: key, ...(input.key ? { key: input.key } : {}) });
+      const state = await load(options, input.session, input.session ? {} : { requestKey: key, key: input.key });
       const request = { input, key, identity: sendIdentity(input, key) };
       let session = findConversation(state, input, key);
       if (session) {
