@@ -21,6 +21,7 @@
     "allowJs": false
   },
   "include": [
+    "module.config.ts",
     "agent-conversations.ts",
     "app-overview.ts",
     "authentication.ts",
