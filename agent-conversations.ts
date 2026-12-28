@@ -11,12 +11,12 @@ type Args = Record<string, unknown>;
 type Call = (target: string, args?: Args, options?: { key?: string }) => Promise<unknown>;
 type Transcript = { at: string; kind: string; text?: string; tool?: string; error?: boolean }[];
 type Execution = { runId: string; status: string; active: boolean; phase?: string; reason?: string; canContinue: boolean; replyPending?: boolean; pendingAdmission?: { requestKey: string }; pendingContinuation?: { runId: string; requestKey: string }; applicationDelivery?: ApplicationDelivery[] };
-type Message = { id: string; direction: "in" | "out"; text: string; createdAt: string; attachments: unknown[]; externalId?: string; inReplyTo?: string; input?: string; requestKey?: string; runId?: string; delivery?: "pending" | "accepted"; execution?: Execution; progress?: string };
+type Message = { id: string; direction: "in" | "out"; text: string; createdAt: string; attachments: unknown[]; externalId?: string; inReplyTo?: string; input?: string; requestKey?: string; runId?: string; delivery?: "pending" | "accepted" | "rejected" | "unknown"; failureCode?: string; execution?: Execution; progress?: string };
 type RunRequest = { prompt: string; tools: Target[]; attachments: string[] };
 type Turn = { pendingToolResults?: string[]; applicationDelivery?: ApplicationDelivery[]; deliveryCheckedAt?: string; id: string; key: string; text: string; prompt?: string; input?: string; attachments?: string[]; at: string; runId?: string; status: string; active: boolean; phase?: string; reason?: string; cursor?: string; eventCursor?: string; streamPending?: boolean; continuationOf?: string; runRequest?: RunRequest; baseline: Transcript; transcript: Transcript; interactions: { id: string; status: string }[] };
 type Conversation = { id: string; contextId?: string; key: string; title: string; status: "active" | "ended"; source: "web" | "mcp" | "qq"; createdAt: string; lastActivityAt: string; messages: Message[]; turns: Turn[] };
 type State = { sessions: Conversation[] };
-type Options = { dataDir: string; call: Call; reply: (event: Args) => void; now?: () => Date; source?: "web" | "mcp" | "qq"; tools?: Target[]; deliveryPages?: DeliveryPages };
+type Options = { dataDir: string; call: Call; callStatus?: (selector: { target: "agent.run" | "agent.write"; key: string }) => Promise<{ status: string; output?: unknown }>; reply: (event: Args) => void; now?: () => Date; source?: "web" | "mcp" | "qq"; tools?: Target[]; deliveryPages?: DeliveryPages };
 type Runtime = Options & { now: () => Date; source: "web" | "mcp" | "qq"; background?: boolean; checkDelivery?: ReturnType<typeof createDeliveryReconciler> };
 const deliveryOperation = (options: Runtime): Runtime => ({ ...options, checkDelivery: createDeliveryReconciler(options.call, options.deliveryPages) });
 type SendInput = { session?: string; key?: string; text: unknown; requestKey?: string; attachments?: unknown[]; quotedExternalId?: string };
@@ -28,9 +28,9 @@ const failure = (code: string, message: string) => Object.assign(new Error(messa
 function isRunRequest(input: unknown): input is RunRequest {
   if (!input || typeof input !== "object") return false;
   const value = input as Record<string, unknown>;
-  return typeof value.prompt === "string" && value.prompt.length <= 200_000
-    && Array.isArray(value.tools) && value.tools.length <= 100 && value.tools.every(tool => typeof tool === "string" || !!tool && typeof tool === "object" && typeof (tool as { moduleId?: unknown }).moduleId === "string" && typeof (tool as { tool?: unknown }).tool === "string")
-    && Array.isArray(value.attachments) && value.attachments.length <= 10 && value.attachments.every(ref => typeof ref === "string");
+  return typeof value.prompt === "string"
+    && Array.isArray(value.tools) && value.tools.every(tool => typeof tool === "string" || !!tool && typeof tool === "object" && typeof (tool as { moduleId?: unknown }).moduleId === "string" && typeof (tool as { tool?: unknown }).tool === "string")
+    && Array.isArray(value.attachments) && value.attachments.every(ref => typeof ref === "string");
 }
 function journalDatabase(dataDir: string) {
   const directory = join(dataDir, "conversations"), path = join(directory, "sessions.sqlite");
@@ -128,18 +128,67 @@ async function conversationTools({ tools, call }: Runtime) {
   }
   return selected;
 }
-async function start(options: Runtime, state: State, session: Conversation, turn: Turn) {
-  const { call, source } = options;
-  if (!turn.runRequest) {
-    const tools = await conversationTools(options);
-    if (tools.length > 100) throw failure("conflict", "Web conversation tool selection exceeds 100 interfaces");
-    turn.runRequest = { prompt: turn.prompt ?? turn.text, tools, attachments: turn.attachments ?? [] };
-    // Freeze the complete admission payload before crossing the Agent boundary.
-    await save(options.dataDir, state);
+const refusals = new Set(["invalid", "forbidden", "conflict", "not_found", "cycle"]);
+function command(options: Runtime, message: Message) {
+  const write = message.requestKey !== undefined;
+  return { target: write ? "agent.write" as const : "agent.run" as const, key: `${options.source}-${write ? "write" : "run"}:${message.id}` };
+}
+function settle(session: Conversation, message: Message, turn: Turn | undefined, output: unknown, code?: string) {
+  const result = output as { accepted?: unknown; contextId?: unknown; runId?: unknown; status?: unknown; active?: unknown } | null;
+  if (turn && typeof result?.runId === "string" && result.runId && typeof result.contextId === "string" && result.contextId && typeof result.status === "string" && typeof result.active === "boolean") {
+    session.contextId = result.contextId;
+    turn.runId = result.runId;
+    applyRunView(turn, { runId: result.runId, status: result.status, active: result.active });
+    message.delivery = "accepted";
+  } else if (!turn && result?.accepted === true) message.delivery = "accepted";
+  else {
+    message.delivery = code ? "rejected" : "unknown";
+    if (message.delivery === "rejected") message.failureCode = code;
+    if (turn) { turn.status = message.delivery; turn.active = message.delivery === "unknown"; }
   }
-  const run = await call("agent.run", { ...(session.contextId ? { contextId: session.contextId } : {}), ...turn.runRequest, lane: "foreground" }, { key: `${source}-run:${turn.id}` }) as { runId: string; contextId: string; status: string; active: boolean };
-  session.contextId = run.contextId;
-  turn.runId = run.runId; turn.status = run.status; turn.active = run.active; await save(options.dataDir, state);
+}
+async function submit(options: Runtime, state: State, session: Conversation, message: Message, args: Args, turn?: Turn) {
+  const { target, key } = command(options, message);
+  message.delivery = "pending";
+  await save(options.dataDir, state);
+  let output: unknown;
+  try { output = await options.call(target, args, { key }); }
+  catch (error) {
+    const code = (error as { code?: string } | null)?.code;
+    settle(session, message, turn, undefined, code && refusals.has(code) ? code : undefined);
+    await save(options.dataDir, state);
+    if (!message.failureCode) throw failure("unknown", error instanceof Error ? error.message : "Agent receipt unavailable");
+    throw error;
+  }
+  settle(session, message, turn, output);
+  await save(options.dataDir, state);
+  requireAccepted(message);
+}
+// A frozen command may already have crossed the boundary. Never invoke it again.
+async function reconcileCommand(options: Runtime, state: State, session: Conversation, message: Message, turn?: Turn) {
+  if (message.delivery === "accepted" || message.delivery === "rejected") return;
+  const selector = command(options, message);
+  if (turn && !turn.runRequest) {
+    // Legacy preflight failed before the first possible dispatch.
+    settle(session, message, turn, undefined, "failed");
+  } else {
+    const receipt = await options.callStatus?.(selector).catch(() => undefined);
+    if (receipt?.status === "succeeded" && receipt.output != null) settle(session, message, turn, receipt.output);
+    else if (receipt?.status === "failed") settle(session, message, turn, undefined, "failed");
+    else if (turn && (!receipt || receipt.status === "unknown" || receipt.status === "succeeded")) {
+      const proof = await options.call("agent.recover", { requestKey: selector.key }).catch(() => null) as { state: string; runId?: string; contextId?: string; effectsPending?: boolean } | null;
+      if (proof?.state === "current" || (proof?.state === "stopped" && proof.effectsPending === false)) {
+        // Recovery identifies the original Run, not its result. Read the Run before continuing.
+        settle(session, message, turn, { ...proof, status: "unknown", active: true });
+      } else if (proof?.state === "unadmitted") settle(session, message, turn, undefined, "failed");
+      else return;
+    } else return;
+  }
+  await save(options.dataDir, state);
+}
+function requireAccepted(message: Message) {
+  if (message.delivery === "rejected") throw failure(message.failureCode ?? "failed", "原消息未受理，请使用新请求键发送。");
+  if (message.delivery !== "accepted") throw failure("unknown", "消息是否受理尚未确认，请用原请求键核对。");
 }
 const resumable = new Set(["failed", "timed_out", "provider_unavailable", "cancelled"]);
 function execution(turn: Turn): Execution | null {
@@ -201,10 +250,10 @@ async function readTranscript(call: Call, turn: Turn, before?: string, eventView
       const page = await call("agent.read", { runId: turn.runId, view: "native", limit: 1 }) as AgentReadPage;
       applyRunView(turn, page.run);
     } catch (error) {
-      // A Run that is gone or no longer ours never comes back; stop polling it every second.
-      if (!["not_found", "forbidden"].includes((error as { code?: unknown }).code as string)) return false;
-      turn.status = "failed"; turn.active = false; turn.reason = "这次处理的运行记录已不存在，无法继续读取结果。";
-      return true;
+      // Losing read access (e.g. across versions) does not confirm that an active Run stopped.
+      if (turn.active && ["not_found", "forbidden"].includes((error as { code?: string } | null)?.code ?? "")) {
+        turn.status = "unknown"; turn.reason = terminalReason(turn.status);
+      }
     }
     return false;
   }
@@ -218,6 +267,11 @@ function terminalReply(now: Runtime["now"], turn: Turn, previous?: Message): Mes
 }
 async function refresh(options: Runtime, state: State, session: Conversation, turn: Turn) {
   const { call, now, reply } = options;
+  if (!turn.runId && turn.active && !turn.continuationOf) {
+    const message = session.messages.find(item => item.id === turn.id);
+    if (message) await reconcileCommand(options, state, session, message, turn);
+    else if (!turn.runRequest) { turn.status = "rejected"; turn.active = false; await save(options.dataDir, state); }
+  }
   if (!turn.runId) return;
   const previousTurn = JSON.stringify(turn);
   turn.streamPending = !await readTranscript(call, turn, session.turns[session.turns.indexOf(turn) + 1]?.at, options.source === "mcp");
@@ -266,16 +320,19 @@ function needsBackgroundDelivery(options: Runtime, turn: Turn) {
   return hasPendingDelivery(turn) && (!turn.deliveryCheckedAt || options.now().getTime() - Date.parse(turn.deliveryCheckedAt) >= 1500);
 }
 async function refreshSession(options: Runtime, state: State, session: Conversation) {
+  for (const message of session.messages) {
+    if (message.requestKey && ["pending", "unknown"].includes(message.delivery ?? "")) await reconcileCommand(options, state, session, message);
+  }
   for (const turn of session.turns) {
-    if (needsRefresh(session, turn)) await refresh(options, state, session, turn);
+    if (turn.active || needsRefresh(session, turn)) await refresh(options, state, session, turn);
     else await reconcileDelivery(options, state, session, turn);
   }
 }
 function validateText(input: SendInput): asserts input is TextInput {
-  if (typeof input.text !== "string" || !input.text.trim() || input.text.length > 20000) throw failure("invalid", "Message must contain 1–20000 characters");
+  if (typeof input.text !== "string" || !input.text.trim()) throw failure("invalid", "Message must not be blank");
 }
 function sendIdentity(input: TextInput, key: string) {
-  if (!key || key.length > 200 || (input.key?.length ?? 0) > 200 || (input.attachments?.length ?? 0) > 10) throw failure("invalid", "Invalid message identity or attachments");
+  if (!key || key.length > 200 || (input.key?.length ?? 0) > 200) throw failure("invalid", "Invalid message identity or attachments");
   return JSON.stringify([input.text, input.attachments ?? [], input.quotedExternalId ?? null]);
 }
 function findConversation(state: State, input: TextInput, key: string) {
@@ -291,15 +348,20 @@ async function replaySend(options: Runtime, state: State, session: Conversation,
   const supplemental = session.messages.find(message => message.requestKey === key);
   if (supplemental) {
     assertSendIdentity(supplemental, request);
-    if (supplemental.delivery !== "accepted") throw failure("unknown", "补充消息是否送达尚未确认，请先核对执行状态。");
+    await reconcileCommand(options, state, session, supplemental);
+    requireAccepted(supplemental);
     return { sessionId: session.id, messageId: supplemental.id, runId: supplemental.runId ?? null, queued: false };
   }
   const prior = session.turns.find(turn => turn.key === key);
   if (prior) {
     if (prior.continuationOf) throw failure("conflict", "Web message request identity changed");
     assertSendIdentity(prior, request);
-    if (!prior.runId) await start(options, state, session, prior);
-    return result(session, prior, session.messages.find(m => m.id === prior.id)!);
+    const message = session.messages.find(m => m.id === prior.id)!;
+    if (!prior.runId) {
+      await reconcileCommand(options, state, session, message, prior);
+      requireAccepted(message);
+    }
+    return result(session, prior, message);
   }
 }
 function newConversation(options: Runtime, state: State, input: TextInput) {
@@ -316,16 +378,15 @@ function messagePrompt(session: Conversation, input: TextInput) {
   return input.text;
 }
 async function continueActiveTurn(options: Runtime, state: State, session: Conversation, { input, key, identity, prompt }: PromptedSend) {
-  const { call, now } = options;
+  const { now } = options;
   const active = session.turns.find(turn => turn.active);
   if (!active) return;
-  if (active.runId) await refresh(options, state, session, active);
+  await refresh(options, state, session, active);
   if (!active.active) return;
   if (!active.runId || active.status !== "running") throw failure("conflict", "会话仍在排队或停止尚未确认，请等待状态更新。");
   const message: Message = { id: randomUUID(), direction: "in", text: input.text, createdAt: now().toISOString(), attachments: input.attachments ?? [], input: identity, requestKey: key, runId: active.runId, delivery: "pending" };
-  session.messages.push(message); session.lastActivityAt = message.createdAt; await save(options.dataDir, state);
-  await call("agent.write", { runId: active.runId, input: { kind: "message", text: prompt } }, { key: `${options.source}-write:${message.id}` });
-  message.delivery = "accepted"; await save(options.dataDir, state);
+  session.messages.push(message); session.lastActivityAt = message.createdAt;
+  await submit(options, state, session, message, { runId: active.runId, input: { kind: "message", text: prompt } });
   return { sessionId: session.id, messageId: message.id, runId: active.runId, queued: false };
 }
 async function enqueueTurn(options: Runtime, state: State, session: Conversation, { input, key, identity, prompt }: PromptedSend) {
@@ -333,13 +394,14 @@ async function enqueueTurn(options: Runtime, state: State, session: Conversation
   const at = now().toISOString(), id = randomUUID();
   const message: Message = { id, direction: "in", text: input.text, createdAt: at, externalId: input.requestKey, attachments: input.attachments ?? [] };
   const turn: Turn = { id, key, text: input.text, prompt, input: identity, attachments: (input.attachments ?? []).flatMap(file => file && typeof file === "object" && "ref" in file && typeof file.ref === "string" ? [file.ref] : []), at, status: "pending", active: true, baseline: session.turns.at(-1)?.transcript ?? [], transcript: [], interactions: [] };
+  turn.runRequest = { prompt, tools: await conversationTools(options), attachments: turn.attachments ?? [] };
   session.messages.push(message); session.turns.push(turn); session.lastActivityAt = at;
-  await save(options.dataDir, state); await start(options, state, session, turn);
+  await submit(options, state, session, message, { ...(session.contextId ? { contextId: session.contextId } : {}), ...turn.runRequest, lane: "foreground" }, turn);
   return result(session, turn, message);
 }
 
 function pendingExecution(turn: Turn): Execution {
-  const base = { status: "pending", active: true, canContinue: false };
+  const base = { status: turn.status, active: turn.active, canContinue: false };
   return turn.continuationOf
     ? { ...base, runId: turn.continuationOf, pendingContinuation: { runId: turn.continuationOf, requestKey: turn.key } }
     : { ...base, runId: `pending:${turn.id}`, pendingAdmission: { requestKey: turn.key } };
@@ -425,12 +487,13 @@ export function createAgentConversations(inputOptions: Options) {
     poll: () => serial(async () => {
       const state = await load(options), operation = { ...deliveryOperation(options), background: true };
       for (const session of state.sessions) await refreshSession(operation, { sessions: [session] }, session);
-      return state.sessions.some(session => session.turns.some(turn => needsRefresh(session, turn) || hasPendingDelivery(turn)));
+      return state.sessions.some(session => session.turns.some(turn => turn.active || needsRefresh(session, turn) || hasPendingDelivery(turn))
+        || session.messages.some(message => message.requestKey && (message.delivery === "pending" || message.delivery === "unknown")));
     }),
     runs: async (id?: string) => {
       const state = await load(options, id);
       const sessions = id ? [owned(state, id)] : state.sessions;
-      return sessions.flatMap(session => session.turns.slice(-10).map(turn => ({ id: turn.runId, sessionId: session.id, sessionTitle: session.title,
+      return sessions.flatMap(session => session.turns.map(turn => ({ id: turn.runId, sessionId: session.id, sessionTitle: session.title,
         status: turn.status, active: turn.active, reason: turn.reason, phase: turn.phase, interactions: turn.interactions }))).filter(run => run.id);
     },
     interrupt: (runId: string) => serial(async () => {

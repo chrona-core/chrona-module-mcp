@@ -80,11 +80,11 @@ for (const pendingAdmission of [false, true]) test(`old timeout delivery reconci
   f.state.pages = [{ module: "music", moduleId: "music-id", hash: "b".repeat(40), id: "home", title: "音乐" }];
   const before = f.calls.length;
   const execution = await f.restart().execution(first.sessionId);
-  expect(execution).toMatchObject({ status: pendingAdmission ? "pending" : "running", active: true });
+  expect(execution).toMatchObject({ status: pendingAdmission ? "unknown" : "running", active: true });
   const messages = await f.restart().messages(first.sessionId);
   const corrected = messages.find(message => message.id === saved.id)!;
   expect(corrected.execution).toMatchObject({ runId: first.runId, status: "timed_out", active: false, canContinue: true, applicationDelivery: [{ receipt: receiptFixture(), targets: [{ activation: "active", health: "observed", pages: [{ href: "/p/music/home" }] }], browser: "unknown" }] });
-  expect(f.calls.slice(before).every(call => ["agent.read", "modules.health", "modules.receipt"].includes(call.target))).toBe(true);
+  expect(f.calls.slice(before).every(call => ["agent.read", "agent.recover", "modules.health", "modules.receipt"].includes(call.target))).toBe(true);
   expect(f.calls.filter(call => call.target === "agent.run")).toHaveLength(2);
   expect((await f.journal()).sessions[0].turns[0].applicationDelivery[0].receipt).toEqual(receiptFixture());
   expect(f.replies.some(event => event.message === saved.id && JSON.stringify(event.execution).includes('"activation":"active"'))).toBe(true);
@@ -140,7 +140,10 @@ test("executable pages retain the real registering version and reject callers wi
   await expect(pages.tool("page-set", page, { ...caller, hash: "c".repeat(40) })).rejects.toMatchObject({ code: "conflict" });
   await pages.tool("page-set", page, caller);
   const evidence = [{ module: "music", moduleId: "music-id", hash, id: "home", title: "Music" }];
-  expect(await readDeliveryPages(createPages(dependencies))).toEqual(evidence);
+  const restarted = createPages(dependencies);
+  expect(await readDeliveryPages(restarted)).toEqual([]);
+  await restarted.tool("page-set", page, caller);
+  expect(await readDeliveryPages(restarted)).toEqual(evidence);
   inventory[0]!.activeHash = "d".repeat(40);
   const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, baseline: [], at: "2026-11-09T00:00:00.000Z", applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [receiptEvent()]);

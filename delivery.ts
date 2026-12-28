@@ -11,8 +11,8 @@ export const deliveryReceiptSchema = z.object({
   state: z.enum(["submitted", "pending_approval", "approved", "rejected"]), approvalId: id.nullable(),
   activationFailed: z.literal(true).optional(), reviewReason: z.string().max(4000).optional(), member,
 }).strict();
-const pageSchema = z.object({ id: z.string().min(1).max(200), title: z.string().min(1).max(200), href: z.string().max(1000) }).strict();
-const targetSchema = z.object({ name, moduleId: id, hash, activation: z.enum(["unknown", "active", "different", "inactive"]), health: z.enum(["unknown", "observed", "issue"]), pages: z.array(pageSchema).max(20), pagesCheck: z.enum(["unknown", "current"]) }).strict();
+const pageSchema = z.object({ id: z.string().min(1), title: z.string().min(1), href: z.string() }).strict();
+const targetSchema = z.object({ name, moduleId: id, hash, activation: z.enum(["unknown", "active", "different", "inactive"]), health: z.enum(["unknown", "observed", "issue"]), pages: z.array(pageSchema), pagesCheck: z.enum(["unknown", "current"]) }).strict();
 const deliverySchema = z.object({ receipt: deliveryReceiptSchema, receiptCheck: z.enum(["current", "unknown"]), checkedAt: z.string().datetime().optional(), targets: z.array(targetSchema).length(1), browser: z.literal("unknown") }).strict();
 export type ApplicationDelivery = z.infer<typeof deliverySchema>;
 export type DeliveryPage = { module: string; moduleId: string; hash: string; id: string; title: string };
@@ -21,7 +21,6 @@ type PageIdentity = Omit<DeliveryPage, "hash"> & { hash?: string };
 /** Read full private records: the navigation list intentionally omits the version hash. */
 export async function readDeliveryPages(registry: { list(): Promise<Omit<DeliveryPage, "hash">[]>; get(module: string, id: string): Promise<PageIdentity | null> }): Promise<DeliveryPage[]> {
   const listed = await registry.list();
-  if (listed.length > 1000) throw new Error("Delivery page inventory exceeds its bound");
   const pages: DeliveryPage[] = [];
   for (const item of listed) {
     // A page can disappear or become stale between list and get; it supplies no proof.
@@ -35,7 +34,7 @@ export async function readDeliveryPages(registry: { list(): Promise<Omit<Deliver
 }
 type Call = (target: string, args?: Record<string, unknown>) => Promise<unknown>;
 export function validApplicationDelivery(value: unknown) {
-  const parsed = z.array(deliverySchema).max(4).safeParse(value);
+  const parsed = z.array(deliverySchema).safeParse(value);
   return parsed.success && parsed.data.every(delivery => delivery.targets.every(target => {
     const member = delivery.receipt.member;
     return target.name === member.name && target.moduleId === member.moduleId && target.hash === member.hash
@@ -75,23 +74,25 @@ export function captureApplicationDelivery(input: ReceiptSource, events: unknown
     const deliveries = input.applicationDelivery ??= [];
     const prior = deliveries.find(delivery => delivery.receipt.receiptId === receipt.receiptId);
     if (prior) { if (identity(prior.receipt) === identity(receipt)) prior.receipt = receipt; }
-    else if (deliveries.length < 4) deliveries.push({ receipt, receiptCheck: "unknown", targets: targetsFor(receipt), browser: "unknown" });
+    else deliveries.push({ receipt, receiptCheck: "unknown", targets: targetsFor(receipt), browser: "unknown" });
   }
 }
 
 // A health observation is neither a functional probe nor browser acceptance.
 const healthSchema = z.object({ module: name, moduleId: id, activeHash: hash.nullable(), configuredStatus: z.string(), runtime: z.object({ state: z.string() }), open: z.boolean(), truncated: z.boolean() });
-const healthPageSchema = z.object({ items: z.array(healthSchema).max(50), nextCursor: z.string().nullable() });
-const localPagesSchema = z.array(z.object({ module: name, moduleId: id, hash, id: z.string().min(1).max(200), title: z.string().min(1).max(200) })).max(1000);
+const healthPageSchema = z.object({ items: z.array(healthSchema), nextCursor: z.string().nullable() });
+const localPagesSchema = z.array(z.object({ module: name, moduleId: id, hash, id: z.string().min(1), title: z.string().min(1) }));
 async function readHealth(call: Call) {
   const rows: z.infer<typeof healthSchema>[] = [];
   let cursor: string | undefined;
-  // Match the existing bounded public health pages; missing a target stays unknown.
-  for (let page = 0; page < 4; page++) {
-    const next = healthPageSchema.parse(await call("modules.health", cursor ? { cursor } : {}));
+  const seen = new Set<string>();
+  while (true) {
+    const next = await call("modules.health", cursor ? { cursor } : {}).then(value => healthPageSchema.parse(value)).catch(() => null);
+    if (!next) break;
     rows.push(...next.items);
-    if (!next.nextCursor || next.nextCursor === cursor) break;
+    if (!next.nextCursor || seen.has(next.nextCursor)) break;
     cursor = next.nextCursor;
+    seen.add(cursor);
   }
   return rows;
 }
@@ -112,7 +113,7 @@ function observeTarget(target: ApplicationDelivery["targets"][number], health: z
   if (current.open || ["backoff", "unavailable", "paused"].includes(current.runtime.state)) target.health = "issue";
   else if (!current.truncated && ["running", "idle"].includes(current.runtime.state)) target.health = "observed";
   if (knownPages === undefined) return;
-  target.pages = knownPages.filter(page => page.moduleId === target.moduleId && page.module === target.name && page.hash === target.hash).slice(0, 20).map(page => ({ id: page.id, title: page.title, href: `/p/${encodeURIComponent(page.module)}/${encodeURIComponent(page.id)}` }));
+  target.pages = knownPages.filter(page => page.moduleId === target.moduleId && page.module === target.name && page.hash === target.hash).map(page => ({ id: page.id, title: page.title, href: `/p/${encodeURIComponent(page.module)}/${encodeURIComponent(page.id)}` }));
   if (target.pages.length) target.pagesCheck = "current";
 }
 /** Share observations only within one read operation, never across approval/delivery reads. */

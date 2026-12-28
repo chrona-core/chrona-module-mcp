@@ -60,7 +60,7 @@ test.each(["web", "mcp"] as const)("%s Run reads recover without replay or curso
     } });
     const sent = await restart().send({ text: "check state", requestKey: "original" }), runId = sent.runId!;
     const journal = async () => JSON.parse(await readFile(join(dataDir, "conversations/sessions.sqlite"), "utf8"));
-    await db.run.update({ where: { id: runId }, data: { status: "running", stopStatus: "pending" } });
+    await db.run.update({ where: { id: runId }, data: { status: "running", stopStatus: "pending", eventSequence: 324 } });
     await db.runEvent.create({ data: { runId, sequence: 323, kind: "progress", payload: { type: "progress", value: { phase: "thinking" } } } });
     await db.runEvent.create({ data: { runId, sequence: 324, kind: "raw", payload: { type: "chrona_raw_gap", reason: "too_large" } } });
     expect(await restart().execution(sent.sessionId)).toMatchObject({ status: "running", active: true, phase: "thinking" });
@@ -70,7 +70,7 @@ test.each(["web", "mcp"] as const)("%s Run reads recover without replay or curso
       expect(JSON.parse(Buffer.from(turn.eventCursor, "base64url").toString())).toMatchObject({ kind: "events", sequence: 323 });
       expect(requests.filter(name => name === "transcript")).toHaveLength(0);
       await db.runEvent.create({ data: { runId, sequence: 325, kind: "progress", payload: { type: "progress", value: { phase: "writing" } } } });
-      await db.run.update({ where: { id: runId }, data: { status: "finished", stopStatus: "confirmed", endedAt: new Date() } });
+      await db.run.update({ where: { id: runId }, data: { status: "finished", stopStatus: "confirmed", endedAt: new Date(), eventSequence: 325 } });
       expect(await restart().poll()).toBe(false);
       expect(calls.filter(call => call.name === "read").map(call => call.args)).toEqual([
         { runId, view: "events", limit: 100 }, { runId, view: "events", cursor: turn.eventCursor, limit: 100 }, { runId, limit: 100 },

@@ -12,7 +12,7 @@ const schema = (properties: Args = {}, required: string[] = []) => ({ type: "obj
 type McpTool = { name: string; description: string; inputSchema: Args; run(args: Args): Promise<unknown>; destructive?: boolean };
 type Contract = { target: string | { moduleId: string; tool: string }; label?: string; inputSchema: Args; moduleId?: string; hash?: string; policy?: "allow" | "ask" };
 const call = (target: string, args: Args = {}, options: { key?: string } = {}) => applicationCall(target, Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined)), options);
-const conversations = createAgentConversations({ source: "mcp", dataDir: storage.resource("conversations", "tree"), call, reply: () => {} });
+const conversations = createAgentConversations({ source: "mcp", dataDir: storage.resource("conversations", "tree"), call, callStatus: chrona.callStatus, reply: () => {} });
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let disconnected = false;
 function schedulePoll() {
@@ -28,8 +28,8 @@ function schedulePoll() {
 onDisconnect(() => { disconnected = true; clearTimeout(pollTimer); });
 schedulePoll();
 async function ask(args: Args) {
-  const sent = await conversations.send({ session: args.sessionId as string | undefined, key: args.key as string | undefined, text: args.text, requestKey: args.requestKey as string | undefined });
   try {
+    const sent = await conversations.send({ session: args.sessionId as string | undefined, key: args.key as string | undefined, text: args.text, requestKey: args.requestKey as string | undefined });
     const until = Date.now() + 120000;
     while (Date.now() < until) {
       const run = await conversations.execution(sent.sessionId, sent.runId);
@@ -72,7 +72,7 @@ const tools: McpTool[] = [
     return { items: page.messages, nextCursor: page.nextCursor };
   } },
   { name: "chrona_session_transcript", description: "Read the latest turn's bounded transcript from an MCP-owned conversation.", inputSchema: schema({ sessionId: str() }, ["sessionId"]), run: ({ sessionId }) => conversations.transcript(sessionId as string) },
-  { name: "chrona_chat", description: "Send a user message to an MCP conversation or start one; wait for its foreground Agent reply. Reuse requestKey for the same message.", inputSchema: schema({ text: { type: "string", minLength: 1, maxLength: 20000 }, sessionId: str(), key: { type: "string", minLength: 1, maxLength: 200 }, requestKey: { type: "string", minLength: 1, maxLength: 200 } }, ["text"]), run: ask },
+  { name: "chrona_chat", description: "Send a user message to an MCP conversation or start one; wait for its foreground Agent reply. Reuse requestKey for the same message.", inputSchema: schema({ text: str("Agent run prompt or supplemental message; the respective Agent contract applies."), sessionId: str(), key: { type: "string", minLength: 1, maxLength: 200 }, requestKey: { type: "string", minLength: 1, maxLength: 200 } }, ["text"]), run: ask },
   { name: "chrona_runs", description: "Read only the runs owned by MCP conversations.", inputSchema: schema({ sessionId: str() }), run: ({ sessionId }) => conversations.runs(sessionId as string | undefined) },
   { name: "chrona_run_answer", description: "Answer an MCP run's question only with the user's decision.", destructive: true, inputSchema: schema({ interactionId: str(), decision: { type: "string", enum: ["submit", "cancel"] }, value: { type: ["boolean", "integer", "string"] } }, ["interactionId", "decision"]), run: async ({ interactionId, decision, value }) => { await conversations.poll(); return conversations.answer(interactionId as string, decision === "cancel" ? { decision } : { decision, value }); } },
   { name: "chrona_run_cancel", description: "Interrupt one MCP-owned run, preserving completed work.", inputSchema: schema({ runId: str() }, ["runId"]), run: ({ runId }) => conversations.interrupt(runId as string) },

@@ -154,6 +154,106 @@ test("[MCP-009] [MCP-018] a supplemental request in an older conversation cannot
   expect(effects).toEqual(["agent.run", "agent.run", "agent.write", "agent.run"]);
 });
 
+test("[MCP-009] [MCP-010] discovery failure, refused commands and lost receipts survive restart without redispatch", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "mcp-admission-")); directories.push(dataDir);
+  const commands: string[] = [], checks: string[] = [];
+  let mode = "discovery", recovered = false;
+  const run = { runId: "run-original", contextId: "context", active: true, status: "running" };
+  const restart = () => createAgentConversations({ dataDir, source: "mcp", reply: () => {},
+    callStatus: async ({ target, key }) => {
+      checks.push(key);
+      return recovered ? { status: "succeeded", output: target === "agent.run" ? run : { accepted: true } } : { status: "unknown" };
+    },
+    call: async (target, args, options) => {
+      if (target === "modules.list") { if (mode === "discovery") throw Error("discovery unavailable"); return { items: [] }; }
+      if (target === "modules.tools") return { items: Array.from({ length: 101 }, (_, i) => ({ target: `example.tool${i}` })) };
+      if (target === "agent.read") return { run, items: [], interactions: [], nextCursor: null };
+      if (target === "agent.recover") throw Error("offline");
+      commands.push(options!.key!);
+      if (target === "agent.run") expect(args!.tools).toHaveLength(101);
+      throw Object.assign(Error(mode), { code: mode });
+    } });
+  const first = { key: "thread", requestKey: "first", text: "first" };
+  await expect(restart().send(first)).rejects.toThrow("discovery unavailable");
+  expect(await restart().list()).toHaveLength(0);
+  for (const requestKey of ["first", "follow"]) {
+    mode = "invalid";
+    const refused = { ...first, requestKey };
+    await expect(restart().send(refused)).rejects.toMatchObject({ code: "invalid" });
+    await expect(restart().send(refused)).rejects.toMatchObject({ code: "invalid" });
+    mode = "unknown"; recovered = false;
+    const lost = { ...first, requestKey: `${requestKey}-lost` };
+    await expect(restart().send(lost)).rejects.toMatchObject({ code: "unknown" });
+    await expect(restart().send(lost)).rejects.toMatchObject({ code: "unknown" });
+    expect(await restart().poll()).toBe(true);
+    expect(checks.at(-1)).toBe(commands.at(-1));
+    recovered = true;
+    expect((await restart().send(lost)).runId).toBe(run.runId);
+  }
+  expect(commands.map(key => key.split(":")[0])).toEqual(["mcp-run", "mcp-run", "mcp-write", "mcp-write"]);
+  const [thread] = await restart().list();
+  expect((await restart().snapshot(thread!.id)).messages.map(m => m.delivery)).toEqual(["rejected", "accepted", "rejected", "accepted"]);
+});
+
+test("[MCP-010] original receipt confirms non-admission or write refusal without replay", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "mcp-refused-")); directories.push(dataDir);
+  const commands: string[] = [];
+  const run = { runId: "r", contextId: "ctx", active: true, status: "running" };
+  const app = createAgentConversations({ dataDir, source: "mcp", tools: [], reply() {},
+    callStatus: async ({ target }) => ({ status: target === "agent.write" ? "failed" : "unknown" }),
+    call: async target => {
+      if (target === "agent.recover") return { state: "unadmitted" };
+      if (target === "agent.read") return { run, items: [], interactions: [], nextCursor: null };
+      commands.push(target);
+      if (commands.length === 2) return run;
+      throw Error("lost");
+    } });
+  for (const requestKey of ["initial", "follow"]) {
+    const input = { key: "thread", text: "hello", requestKey };
+    await expect(app.send(input)).rejects.toMatchObject({ code: "unknown" });
+    await expect(app.send(input)).rejects.toMatchObject({ code: "failed" });
+    if (requestKey === "initial") expect((await app.send({ ...input, requestKey: "next" })).runId).toBe("r");
+  }
+  expect(commands).toEqual(["agent.run", "agent.run", "agent.write"]);
+});
+
+test("[MCP-010] a lost admission waits for original effects, then exposes stopped history without restarting", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "mcp-stopped-")); directories.push(dataDir);
+  let effectsPending = true, starts = 0, original = "";
+  const restart = () => createAgentConversations({ dataDir, source: "mcp", tools: [], reply() {},
+    callStatus: async () => { throw Object.assign(Error("another version"), { code: "forbidden" }); },
+    call: async (target, args, options) => {
+      if (target === "agent.run") {
+        if (++starts === 1) { original = options!.key!; throw Error("lost"); }
+        return { contextId: "ctx", runId: "new", status: "queued", active: true };
+      }
+      if (target === "agent.recover" && args?.requestKey === original) return { state: "stopped", contextId: "ctx", runId: "old", effectsPending };
+      if (target === "agent.read") return { run: { runId: "old", status: "finished", active: false }, items: [], interactions: [], transcript: [], nextCursor: null };
+      throw Error("unexpected call");
+    } });
+  const first = { key: "thread", requestKey: "old", text: "hello" };
+  await expect(restart().send(first)).rejects.toMatchObject({ code: "unknown" });
+  await expect(restart().send(first)).rejects.toMatchObject({ code: "unknown" });
+  await expect(restart().send({ ...first, requestKey: "next" })).rejects.toMatchObject({ code: "conflict" });
+  effectsPending = false;
+  expect((await restart().send(first)).runId).toBe("old");
+  expect((await restart().send({ ...first, requestKey: "next" })).runId).toBe("new");
+  expect(starts).toBe(2);
+});
+
+test("[MCP-012] old preflight rows do not block admission; long prompts and all runs remain accessible", async () => {
+  const f = await fixture(createAgentConversations, "mcp");
+  const turns = Array.from({ length: 11 }, (_, i) => ({ ...f.saved.turns[0]!, id: `t${i}`, runId: `r${i}`, active: false, status: "finished" }));
+  await writeFile(f.path, JSON.stringify({ sessions: [{ ...f.saved, turns: [...turns, { ...f.saved.turns[0]!, runId: undefined, status: "pending" }] }] }));
+  const text = "😀".repeat(20001);
+  const app = createAgentConversations({ dataDir: join(f.path, "../.."), source: "mcp", tools: [], reply: () => {}, call: async (target, args) => {
+    expect(target).toBe("agent.run"); expect(args?.prompt).toBe(text);
+    return { runId: "new", contextId: "context", active: true, status: "queued" };
+  } });
+  await app.send({ session: f.saved.id, requestKey: "new", text });
+  expect((await app.runs(f.saved.id)).map(run => run.id)).toEqual([...turns.map(t => t.runId), "new"]);
+});
+
 test("[MCP-017] mixed journals exclude foreign conversations from reads, writes and background refresh", async () => {
   const f = await fixture(createAgentConversations, "mcp");
   const foreign = session("web");

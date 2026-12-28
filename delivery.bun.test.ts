@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { captureApplicationDelivery, reconcileApplicationDelivery, type ApplicationDelivery } from "./delivery";
+import { captureApplicationDelivery, readDeliveryPages, validApplicationDelivery, reconcileApplicationDelivery, type ApplicationDelivery } from "./delivery";
 
 import { receiptFixture, receiptEvent, healthFixture } from "./delivery-fixture";
 
@@ -30,16 +30,30 @@ test("a fixed single-member receipt retains its approval through exact recovery"
   expect(turn.applicationDelivery[0]).toMatchObject({ receiptCheck: "current", receipt: output });
 });
 
-test("exact tool results deduplicate and bound receipts, targets and current checks", async () => {
+test("[MCP-015] exact tool results deduplicate without dropping later receipts", async () => {
   const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [receiptEvent(), receiptEvent()]);
   expect(turn.applicationDelivery).toHaveLength(1);
   captureApplicationDelivery(turn, Array.from({ length: 7 }, (_, index) => ({ ...receiptEvent(), payload: { type: "tool-result", value: { ...receiptEvent().payload.value, output: { ...receiptFixture(), receiptId: `other-${index}` } } } })));
-  expect(turn.applicationDelivery).toHaveLength(4);
+  expect(turn.applicationDelivery).toHaveLength(8);
   const calls: string[] = [];
   await reconcileApplicationDelivery(async target => { calls.push(target); throw new Error("denied"); }, turn.applicationDelivery, "2026-11-09T00:00:04.000Z");
   expect(new Set(calls)).toEqual(new Set(["modules.health", "modules.receipt"]));
   expect(turn.applicationDelivery[0]).toMatchObject({ receiptCheck: "unknown", browser: "unknown", targets: [{ activation: "unknown", health: "unknown", pagesCheck: "unknown", pages: [] }] });
+});
+
+test("[MCP-015] inventories and health cursors reach late targets without trimming pages", async () => {
+  const listed = Array.from({ length: 1001 }, (_, index) => ({ module: "music", moduleId: "music-id", id: `${index}`, title: "Music" }));
+  const pages = await readDeliveryPages({ list: async () => listed, get: async (_, id) => ({ ...listed[Number(id)]!, hash: "b".repeat(40) }) });
+  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  captureApplicationDelivery(turn, [receiptEvent()]);
+  await reconcileApplicationDelivery(async (target, args) => {
+    if (target === "modules.receipt") return receiptFixture();
+    const page = Number(args?.cursor ?? 0);
+    return page < 4 ? { items: [], nextCursor: String(page + 1) } : { items: [healthFixture()], nextCursor: null };
+  }, turn.applicationDelivery, "2026-11-09T00:00:04.000Z", async () => pages);
+  expect(turn.applicationDelivery[0]!.targets[0]!.pages).toHaveLength(listed.length);
+  expect(validApplicationDelivery(turn.applicationDelivery)).toBe(true);
 });
 
 test("receipt checks cannot replace immutable targets and pages require the exact active hash", async () => {
