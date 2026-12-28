@@ -21,16 +21,15 @@ function agentRead(items: () => unknown[], events: () => unknown[] = () => []) {
 }
 
 for (const size of [2000, 2001]) test(`consumer Agent read receipt envelope at ${size} characters`, async () => {
-  const receipt = receiptFixture();
-  receipt.members = Array.from({ length: 4 }, (_, i) => ({ ...receipt.members[0]!, name: `music-${i}${"x".repeat(50)}`, moduleId: `music-${i}`, versionId: "v".repeat(128) }));
+  const receipt = { ...receiptFixture(), reviewReason: "" };
   const base = JSON.stringify({ result: receipt }).length;
-  receipt.requestKey = "r".repeat(size - base + receipt.requestKey.length);
+  receipt.reviewReason = "r".repeat(size - base);
   deliveryReceiptSchema.parse(receipt);
   const item = { ...receiptItem(), text: JSON.stringify({ result: receipt }) };
   expect(item.text).toHaveLength(size);
   const event = receiptEvent(); event.payload.value.output = receipt;
   const stream = await agentRead(() => [item], () => [event])();
-  const turn = { runId: "run-1", at: "2026-11-09T00:00:02.000Z", baseline: [], runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  const turn = { runId: "run-1", at: "2026-11-09T00:00:02.000Z", baseline: [], runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, stream.items);
   expect(turn.applicationDelivery[0]?.receipt).toEqual(receipt);
   expect(stream.transcript?.[0]).toMatchObject({ kind: "result", text: item.text });
@@ -59,7 +58,7 @@ async function conversationFixture() {
     }
     throw new Error(`Unexpected delivery call ${target}`);
   };
-  const restart = () => createAgentConversations({ dataDir, call, tools: [{ moduleId: "author-id", tool: "submit" }], now: () => new Date(clock), reply: event => { replies.push(event); }, deliveryPages: async () => state.pages });
+  const restart = () => createAgentConversations({ dataDir, call, tools: [{ moduleId: "author-id", tool: "receipt" }], now: () => new Date(clock), reply: event => { replies.push(event); }, deliveryPages: async () => state.pages });
   const journal = async () => JSON.parse(await readFile(join(dataDir, "conversations/sessions.sqlite"), "utf8"));
   return { restart, journal, calls, replies, runs, state, advance: () => { clock += 2000; } };
 }
@@ -121,7 +120,7 @@ test("Web private list/get reader proves only the full current page identity", a
   await pages.tool("page-set", page, owner);
   expect((await pages.list())[0]).not.toHaveProperty("hash");
   expect(await readDeliveryPages(pages)).toEqual([{ module: "music", moduleId: "music-id", hash, id: "home", title: "音乐" }]);
-  const turn = { runId: "run-1", at: "2026-11-09T00:00:02.000Z", baseline: [], runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  const turn = { runId: "run-1", at: "2026-11-09T00:00:02.000Z", baseline: [], runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [receiptEvent()]);
   const call = async (target: string) => target === "modules.health" ? { items: [healthFixture()], nextCursor: null } : receiptFixture();
   await reconcileApplicationDelivery(call, turn.applicationDelivery, "2026-11-09T00:00:05.000Z", () => readDeliveryPages(pages));
@@ -143,7 +142,7 @@ test("executable pages retain the real registering version and reject callers wi
   const evidence = [{ module: "music", moduleId: "music-id", hash, id: "home", title: "Music" }];
   expect(await readDeliveryPages(createPages(dependencies))).toEqual(evidence);
   inventory[0]!.activeHash = "d".repeat(40);
-  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, baseline: [], at: "2026-11-09T00:00:00.000Z", applicationDelivery: [] as ApplicationDelivery[] };
+  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, baseline: [], at: "2026-11-09T00:00:00.000Z", applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [receiptEvent()]);
   await reconcileApplicationDelivery(async (name: string) => name === "modules.health" ? { items: [{ ...healthFixture(), activeHash: inventory[0]!.activeHash }], nextCursor: null } : receiptFixture(), turn.applicationDelivery, "2026-11-09T00:00:07.000Z", () => readDeliveryPages(pages));
   expect(turn.applicationDelivery[0]!.targets[0]).toMatchObject({ activation: "different", pages: [], pagesCheck: "unknown" });

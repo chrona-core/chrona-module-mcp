@@ -33,7 +33,7 @@ test.each(["web", "mcp"] as const)("%s Run reads recover without replay or curso
     }
     throw new Error(`Unexpected Provider call: ${event.trigger.id}`);
   });
-  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, isolated: false, startModule: peer.startModule } };
+  const ports: StewardPorts = { db, dataDir, publicUrl: null, now: () => new Date(), sandbox: { available: true, startModule: peer.startModule } };
   try {
     const workspaceId = (await db.workspace.create({ data: { name: "conversation Run evidence" } })).id;
     const declaration: AgentProviderRegistration = {

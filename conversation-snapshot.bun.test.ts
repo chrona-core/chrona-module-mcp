@@ -77,15 +77,15 @@ test("updating one session leaves other session rows untouched", async () => {
   } finally { db.close(); }
 });
 
-test("[SDK-071] saving a legacy MCP conversation preserves its admitted attachment references", async () => {
+test("[SDK-071] saving a MCP conversation preserves its admitted attachment references", async () => {
   const f = await fixture(createAgentConversations, "mcp");
   const content = [f.saved.messages[0]!.attachments[0]!.ref];
-  const turn = { ...f.saved.turns[0]!, content, runRequest: { prompt: "saved", tools: [], content } };
+  const turn = { ...f.saved.turns[0]!, attachments: content, runRequest: { prompt: "saved", tools: [], attachments: content } };
   await writeFile(f.path, JSON.stringify({ version: 1, sessions: [{ ...f.saved, turns: [turn] }] }));
   const before = await f.disk();
   expect((await f.app.snapshot(f.saved.id)).execution?.runId).toBe(turn.runId);
   expect(await f.disk()).toEqual(before);
-  await f.app.update(f.saved.id, { title: "Renamed legacy conversation" });
+  await f.app.update(f.saved.id, { title: "Renamed conversation" });
   const saved = JSON.parse((await f.disk()).bytes).sessions[0];
   expect(saved.messages[0].attachments).toEqual(f.saved.messages[0]!.attachments);
   expect(saved.turns[0].attachments).toEqual(content);

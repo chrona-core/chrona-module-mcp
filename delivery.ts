@@ -5,19 +5,15 @@ import { z } from "zod";
 const id = z.string().min(1).max(128);
 const hash = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const name = z.string().regex(/^[a-z][a-z0-9-]*$/).max(64);
-const member = z.object({ name, moduleId: id, hash, versionId: id, expectedActiveHash: hash.nullable(), materialDigest: z.string().regex(/^[a-f0-9]{64}$/), status: z.enum(["building", "testing", "pending_review", "approved", "rejected"]), selected: z.boolean() }).strict();
+const member = z.object({ name, moduleId: id, hash, versionId: id, expectedActiveHash: hash.nullable(), sourceCommit: hash.optional(), materialDigest: z.string().regex(/^[a-f0-9]{64}$/), status: z.enum(["building", "testing", "pending_review", "approved", "rejected"]), selected: z.boolean() }).strict();
 export const deliveryReceiptSchema = z.object({
   receiptId: id, admissionId: id, requestKey: z.string().min(1).max(200), submitter: z.object({ moduleId: id, hash }).strict(),
-  state: z.enum(["submitted", "pending_approval", "approved", "rejected"]), approvalId: id.nullable(), members: z.array(member).min(1).max(4),
-}).strict().refine(receipt => new Set(receipt.members.map(item => item.moduleId)).size === receipt.members.length && new Set(receipt.members.map(item => item.name)).size === receipt.members.length);
-const currentReceipt = z.preprocess(value => {
-  if (!value || typeof value !== "object" || !("member" in value) || "members" in value) return value;
-  const { member, ...receipt } = value;
-  return { ...receipt, members: [member] };
-}, deliveryReceiptSchema);
+  state: z.enum(["submitted", "pending_approval", "approved", "rejected"]), approvalId: id.nullable(),
+  activationFailed: z.literal(true).optional(), reviewReason: z.string().max(4000).optional(), member,
+}).strict();
 const pageSchema = z.object({ id: z.string().min(1).max(200), title: z.string().min(1).max(200), href: z.string().max(1000) }).strict();
 const targetSchema = z.object({ name, moduleId: id, hash, activation: z.enum(["unknown", "active", "different", "inactive"]), health: z.enum(["unknown", "observed", "issue"]), pages: z.array(pageSchema).max(20), pagesCheck: z.enum(["unknown", "current"]) }).strict();
-const deliverySchema = z.object({ receipt: deliveryReceiptSchema, receiptCheck: z.enum(["current", "unknown"]), checkedAt: z.string().datetime().optional(), targets: z.array(targetSchema).min(1).max(4), browser: z.literal("unknown") }).strict();
+const deliverySchema = z.object({ receipt: deliveryReceiptSchema, receiptCheck: z.enum(["current", "unknown"]), checkedAt: z.string().datetime().optional(), targets: z.array(targetSchema).length(1), browser: z.literal("unknown") }).strict();
 export type ApplicationDelivery = z.infer<typeof deliverySchema>;
 export type DeliveryPage = { module: string; moduleId: string; hash: string; id: string; title: string };
 export type DeliveryPages = () => Promise<DeliveryPage[]>;
@@ -40,26 +36,26 @@ export async function readDeliveryPages(registry: { list(): Promise<Omit<Deliver
 type Call = (target: string, args?: Record<string, unknown>) => Promise<unknown>;
 export function validApplicationDelivery(value: unknown) {
   const parsed = z.array(deliverySchema).max(4).safeParse(value);
-  return parsed.success && parsed.data.every(delivery => delivery.targets.length === delivery.receipt.members.length && delivery.targets.every((target, index) => {
-    const member = delivery.receipt.members[index]!;
+  return parsed.success && parsed.data.every(delivery => delivery.targets.every(target => {
+    const member = delivery.receipt.member;
     return target.name === member.name && target.moduleId === member.moduleId && target.hash === member.hash
       && target.pages.every(page => page.href === `/p/${encodeURIComponent(target.name)}/${encodeURIComponent(page.id)}`);
   }));
 }
-const targetsFor = (receipt: ApplicationDelivery["receipt"]): ApplicationDelivery["targets"] => receipt.members.map(item => ({ name: item.name, moduleId: item.moduleId, hash: item.hash, activation: "unknown", health: "unknown", pages: [], pagesCheck: "unknown" }));
-const identity = (receipt: ApplicationDelivery["receipt"]) => JSON.stringify([receipt.receiptId, receipt.admissionId, receipt.requestKey, receipt.submitter, receipt.members.map(({ status: _status, selected: _selected, ...item }) => item)]);
+const targetsFor = (receipt: ApplicationDelivery["receipt"]): ApplicationDelivery["targets"] => [receipt.member].map(item => ({ name: item.name, moduleId: item.moduleId, hash: item.hash, activation: "unknown", health: "unknown", pages: [], pagesCheck: "unknown" }));
+const identity = (receipt: ApplicationDelivery["receipt"]) => JSON.stringify([receipt.receiptId, receipt.admissionId, receipt.requestKey, receipt.submitter, [receipt.member].map(({ status: _status, selected: _selected, ...item }) => item)]);
 
 /** Only complete persisted results from this Run establish delivery; transcript is display only. */
 type ReceiptSource = { applicationDelivery?: ApplicationDelivery[]; pendingToolResults?: string[]; runId?: string; runRequest?: { tools: (string | { moduleId: string; tool: string })[] } };
 const resultEvent = z.object({
   kind: z.literal("tool-result"), payload: z.object({ type: z.literal("tool-result"), value: z.object({
-    runId: id, callId: id, target: z.union([z.enum(["modules.submit", "modules.receipt"]), z.object({ moduleId: id, tool: z.enum(["submit", "receipt"]) }).strict()]),
+    runId: id, callId: id, target: z.union([z.literal("modules.receipt"), z.object({ moduleId: id, tool: z.literal("receipt") }).strict()]),
     moduleId: id, hash, status: z.enum(["succeeded", "failed", "unknown"]), outputState: z.enum(["complete", "filtered", "omitted"]), output: z.unknown(),
   }).strict() }),
 });
 function completeReceipt(result: z.infer<typeof resultEvent>["payload"]["value"]) {
   if (result.status !== "succeeded" || result.outputState !== "complete") return;
-  const parsed = currentReceipt.safeParse(result.output);
+  const parsed = deliveryReceiptSchema.safeParse(result.output);
   if (!parsed.success) return;
   const receipt = parsed.data;
   if (typeof result.target !== "string" && (result.moduleId !== receipt.submitter.moduleId || result.hash !== receipt.submitter.hash)) return;
@@ -102,7 +98,7 @@ async function readHealth(call: Call) {
 async function receiptCheck(call: Call, delivery: ApplicationDelivery) {
   delivery.receiptCheck = "unknown";
   try {
-    const receipt = currentReceipt.parse(await call("modules.receipt", { receiptId: delivery.receipt.receiptId }));
+    const receipt = deliveryReceiptSchema.parse(await call("modules.receipt", { receiptId: delivery.receipt.receiptId }));
     if (identity(receipt) !== identity(delivery.receipt)) return;
     delivery.receipt = receipt; delivery.receiptCheck = "current";
   } catch { /* Unavailable, denied or malformed exact checks remain unknown. */ }

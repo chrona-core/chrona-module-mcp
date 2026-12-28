@@ -44,7 +44,7 @@ type Selection = { key?: string; requestKey?: string; runId?: string; questionId
 async function load({ dataDir, source }: Runtime, id?: string, selection: Selection = {}): Promise<State> {
   const path = join(dataDir, "conversations", "sessions.sqlite");
   if (!existsSync(path)) {
-    if (existsSync(join(dataDir, "conversations", "state.json"))) throw failure("conflict", "Legacy conversation storage requires an explicit offline migration; refusing to start an empty journal");
+    if (existsSync(join(dataDir, "conversations", "state.json"))) throw failure("conflict", "Unsupported conversation storage format");
     return { sessions: [] };
   }
   const db = new Database(path, { readonly: true, strict: true });
@@ -89,18 +89,11 @@ function validSession(session: Conversation | null, summary: boolean) {
   if (!session) return false;
   if (!summary && (!Array.isArray(session.messages) || !Array.isArray(session.turns))) return false;
   if (summary) return true;
-  for (const turn of session.turns) {
-    migrateAttachmentRefs(turn);
-    if (turn.runRequest) migrateAttachmentRefs(turn.runRequest);
-  }
   return session.turns.every(validTurn);
 }
-function migrateAttachmentRefs(value: { attachments?: string[]; content?: string[] }) {
-  if (value.attachments === undefined && Array.isArray(value.content)) value.attachments = value.content;
-  delete value.content;
-}
 function validTurn(turn: Turn) {
-  return (turn.pendingToolResults === undefined || (Array.isArray(turn.pendingToolResults)
+  return !Object.hasOwn(turn, "content") && (!turn.runRequest || !Object.hasOwn(turn.runRequest, "content"))
+    && (turn.pendingToolResults === undefined || (Array.isArray(turn.pendingToolResults)
       && turn.pendingToolResults.every(id => typeof id === "string" && !!id && id.length <= 128)))
     && (turn.runRequest === undefined || isRunRequest(turn.runRequest))
     && (turn.applicationDelivery === undefined || validApplicationDelivery(turn.applicationDelivery))

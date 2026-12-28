@@ -5,9 +5,9 @@ import { receiptFixture, receiptEvent, healthFixture } from "./delivery-fixture"
 
 for (const mode of ["prose", "wrong-tool", "error", "filtered", "omitted", "other-run", "other-module", "other-version", "not-selected", "invalid-receipt"] as const) test(`delivery requires bound complete persisted result: ${mode}`, () => {
   const item = receiptEvent(), result = item.payload.value;
-  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   if (mode === "prose") item.kind = "text";
-  if (mode === "wrong-tool") result.target = { moduleId: "unrelated-id", tool: "submit" };
+  if (mode === "wrong-tool") result.target = { moduleId: "unrelated-id", tool: "receipt" };
   if (mode === "error") result.status = "failed";
   if (mode === "filtered") result.outputState = "filtered";
   if (mode === "omitted") result.outputState = "omitted";
@@ -15,24 +15,23 @@ for (const mode of ["prose", "wrong-tool", "error", "filtered", "omitted", "othe
   if (mode === "other-module") result.moduleId = "reinstalled-author";
   if (mode === "other-version") result.hash = "e".repeat(40);
   if (mode === "not-selected") turn.runRequest.tools = [];
-  if (mode === "invalid-receipt") result.output.members = [];
+  if (mode === "invalid-receipt") Object.assign(result.output, { member: undefined, members: [result.output.member] });
   captureApplicationDelivery(turn, [item]);
   expect(turn.applicationDelivery).toEqual([]);
 });
 
 test("a fixed single-member receipt retains its approval through exact recovery", async () => {
   const event = receiptEvent();
-  const { members, ...fields } = event.payload.value.output;
-  const output = { ...fields, state: "pending_approval", approvalId: "original-approval", member: members[0] };
-  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  const output = { ...event.payload.value.output, state: "pending_approval", approvalId: "original-approval" };
+  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [{ ...event, payload: { ...event.payload, value: { ...event.payload.value, output } } }]);
   await reconcileApplicationDelivery(async target => target === "modules.health" ? { items: [healthFixture()], nextCursor: null } : output,
     turn.applicationDelivery, "2026-11-09T00:00:04.000Z");
-  expect(turn.applicationDelivery[0]).toMatchObject({ receiptCheck: "current", receipt: { receiptId: output.receiptId, approvalId: output.approvalId, members } });
+  expect(turn.applicationDelivery[0]).toMatchObject({ receiptCheck: "current", receipt: output });
 });
 
 test("exact tool results deduplicate and bound receipts, targets and current checks", async () => {
-  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [receiptEvent(), receiptEvent()]);
   expect(turn.applicationDelivery).toHaveLength(1);
   captureApplicationDelivery(turn, Array.from({ length: 7 }, (_, index) => ({ ...receiptEvent(), payload: { type: "tool-result", value: { ...receiptEvent().payload.value, output: { ...receiptFixture(), receiptId: `other-${index}` } } } })));
@@ -44,9 +43,9 @@ test("exact tool results deduplicate and bound receipts, targets and current che
 });
 
 test("receipt checks cannot replace immutable targets and pages require the exact active hash", async () => {
-  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [receiptEvent()]);
-  const call = async (target: string) => target === "modules.health" ? { items: [healthFixture()], nextCursor: null } : { ...receiptFixture(), members: [{ ...receiptFixture().members[0], hash: "d".repeat(40) }] };
+  const call = async (target: string) => target === "modules.health" ? { items: [healthFixture()], nextCursor: null } : { ...receiptFixture(), member: { ...receiptFixture().member, hash: "d".repeat(40) } };
   const pages = [{ module: "music", moduleId: "music-id", hash: "d".repeat(40), id: "home", title: "Music" }, { module: "other", moduleId: "other-id", hash: "b".repeat(40), id: "home", title: "Other" }];
   await reconcileApplicationDelivery(call, turn.applicationDelivery, "2026-11-09T00:00:04.000Z", async () => pages);
   expect(turn.applicationDelivery[0]).toMatchObject({ receiptCheck: "unknown", targets: [{ hash: "b".repeat(40), activation: "active", health: "observed", pages: [] }], browser: "unknown" });
@@ -68,7 +67,7 @@ for (const [change, activation, health] of [
   [{ activeHash: "d".repeat(40) }, "different", "unknown"],
   [{ moduleId: "unrelated-id" }, "unknown", "unknown"],
 ] as const) test(`current delivery observation: ${JSON.stringify(change)}`, async () => {
-  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "submit" }] }, applicationDelivery: [] as ApplicationDelivery[] };
+  const turn = { runId: "run-1", runRequest: { tools: [{ moduleId: "author-id", tool: "receipt" }] }, applicationDelivery: [] as ApplicationDelivery[] };
   captureApplicationDelivery(turn, [receiptEvent()]);
   await reconcileApplicationDelivery(async target => target === "modules.health" ? { items: [{ ...healthFixture(), ...change }], nextCursor: null } : receiptFixture(), turn.applicationDelivery, "2026-11-09T00:00:04.000Z");
   expect(turn.applicationDelivery[0]!.targets[0]).toMatchObject({ activation, health, pages: [], pagesCheck: "unknown" });
